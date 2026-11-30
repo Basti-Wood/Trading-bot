@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 
-CHILD_MODES = ("loop", "loop_day")
+CHILD_MODES = ("loop", "loop_day", "scalp")
 
 
 def readonly_token_problem(config):
@@ -46,6 +46,18 @@ def flag(name, default=False):
 class Config:
     data_dir: Path = Path("data")
     symbols: tuple = ("SPY", "QQQ", "IWM")
+    # Scalper (app/scalper.py): very liquid stocks traded all day for a small profit target per share.
+    scalp_symbols: tuple = ("SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMD", "TSLA", "AMZN", "META", "GOOGL")
+    scalp_horizon: int = 10             # minutes until the time exit
+    scalp_min_profit: float = .05       # take-profit at least this many dollars per share
+    scalp_atr_mult: float = 1.          # ... or this many one-minute ATRs, whichever is larger
+    scalp_stop_ratio: float = 1.        # stop distance = take-profit distance × this
+    scalp_min_probability: float = .6   # model probability that the take-profit comes first
+    scalp_cost: float = .02             # assumed spread + slippage per share and round trip, in dollars
+    scalp_max_positions: int = 3
+    scalp_max_entries: int = 6          # per stock and day
+    # Paper account only: also trade stocks whose model lost money in the morning test (to watch it live).
+    scalp_trade_unvalidated: bool = False
     trading_mode: str = "daily"
     daytrade_capital_share: float = .5
     queue_daily_orders: bool = True
@@ -178,7 +190,10 @@ class Config:
         if self.trading_mode not in {"daily", "daytrade", "both", *CHILD_MODES} or self.universe_mode not in {"watchlist", "market"}:
             raise ValueError("TRADING_MODE must be daily/daytrade/both; UNIVERSE_MODE must be watchlist/market")
         if self.trading_mode in CHILD_MODES and not self.coordinated:
-            raise ValueError("The trading-loop strategies run only inside TRADING_MODE=both")
+            raise ValueError("The trading-loop and scalper strategies run only inside TRADING_MODE=both")
+        if (not self.scalp_symbols or len(self.scalp_symbols) > 30
+                or any(not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", s) for s in self.scalp_symbols)):
+            raise ValueError("SCALP_SYMBOLS needs 1 to 30 US stock/ETF symbols")
         if self.trading_mode in {"daytrade", "both", *CHILD_MODES} and not self.paper:
             raise ValueError("The daytrade and trading-loop strategies are currently paper-only")
         if any(not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", s) for s in self.symbols):
@@ -213,6 +228,9 @@ class Config:
                   "daytrade_run_minutes": (5, 240), "daytrade_trail_trigger": (.001, .05),
                   "daytrade_trail_gap": (.001, .05), "loop_timeout": (10, 1800),
                   "loop_join_bars": (0, 20), "loop_join_max_gain": (0, .10),
+                  "scalp_horizon": (2, 60), "scalp_min_profit": (.01, 5), "scalp_atr_mult": (0, 10),
+                  "scalp_stop_ratio": (.25, 4), "scalp_min_probability": (.5, .95), "scalp_cost": (0, 1),
+                  "scalp_max_positions": (1, 20), "scalp_max_entries": (1, 50),
                   "risk_per_trade": (.001, .05), "portfolio_heat": (.01, .30), "regime_caution": (0, 1),
                   "regime_defensive": (0, 1), "cooldown_losses": (0, 20), "cooldown_hours": (1, 336)}
         for name, (lo, hi) in bounds.items():
@@ -251,7 +269,12 @@ class Config:
     @property
     def same_day(self):
         """Strategies that trade inside one session and are flat before the close."""
-        return self.trading_mode in {"daytrade", "loop_day"}
+        return self.trading_mode in {"daytrade", "loop_day", "scalp"}
+
+    @property
+    def scalp(self):
+        """The scalper: many short trades a day on a fixed list of liquid stocks."""
+        return self.trading_mode == "scalp"
 
 
     @property
@@ -290,6 +313,16 @@ class Config:
         return cls(
             data_dir=Path(os.getenv("DATA_DIR", "data-daytrade" if os.getenv("TRADING_MODE") == "daytrade" else "data")),
             symbols=tuple(s.strip().upper() for s in os.getenv("SYMBOLS", "SPY,QQQ,IWM").split(",") if s.strip()),
+            scalp_symbols=tuple(s.strip().upper() for s in env_value("SCALP_SYMBOLS", "SPY,QQQ,AAPL,MSFT,NVDA,AMD,TSLA,AMZN,META,GOOGL").split(",") if s.strip()),
+            scalp_horizon=int(env_value("SCALP_HOLD_MINUTES", "10")),
+            scalp_min_profit=float(env_value("SCALP_MIN_PROFIT_USD", ".05")),
+            scalp_atr_mult=float(env_value("SCALP_ATR_MULTIPLE", "1")),
+            scalp_stop_ratio=float(env_value("SCALP_STOP_RATIO", "1")),
+            scalp_min_probability=float(env_value("SCALP_MIN_PROBABILITY", ".6")),
+            scalp_cost=float(env_value("SCALP_COST_USD", ".02")),
+            scalp_max_positions=int(env_value("SCALP_MAX_POSITIONS", "3")),
+            scalp_max_entries=int(env_value("SCALP_MAX_ENTRIES_PER_STOCK", "6")),
+            scalp_trade_unvalidated=flag("SCALP_PAPER_TRADE_UNVALIDATED"),
             trading_mode=os.getenv("TRADING_MODE", "daily"), universe_mode=os.getenv("UNIVERSE_MODE", "market"),
             daytrade_capital_share=float(os.getenv("DAYTRADE_CAPITAL_SHARE", ".5")),
             queue_daily_orders=flag("QUEUE_DAILY_ORDERS", True),

@@ -194,10 +194,11 @@ class Executor:
         if cfg.loop:
             # Distinct from daily IDs so both bots can trade a symbol on the same day.
             base_id = f"ensemble-{scope}-loop-{session}-{symbol}-{side}"
-        if cfg.loop_intraday:
+        if cfg.loop_intraday or cfg.scalp:
             # Several round trips per day: number each entry; its exit carries the same number.
             entries = len(self.store.session_entries(symbol, session))
-            base_id = f"ensemble-{scope}-lday-{session.replace('-', '')}-{symbol}-{side[0]}{entries + 1 if side == 'buy' else max(1, entries)}"
+            prefix = "scalp" if cfg.scalp else "lday"
+            base_id = f"ensemble-{scope}-{prefix}-{session.replace('-', '')}-{symbol}-{side[0]}{entries + 1 if side == 'buy' else max(1, entries)}"
         if cfg.intraday:
             if side == "buy":
                 suffix = str(len(self.store.session_entries(symbol, session)) + 1)

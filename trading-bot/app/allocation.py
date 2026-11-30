@@ -8,15 +8,16 @@ import math
 
 from . import sizing
 
-BOTS = ("daily", "daytrade", "loop", "loop_day")
-NAMES = {"daily": "Prediction-Bot", "daytrade": "Daytrading-Bot", "loop": "Trading-Loop", "loop_day": "Intraday-Loop"}
+BOTS = ("daily", "daytrade", "loop", "loop_day", "scalp")
+NAMES = {"daily": "Prediction-Bot", "daytrade": "Daytrading-Bot", "loop": "Trading-Loop", "loop_day": "Intraday-Loop",
+         "scalp": "Scalper"}
 
 
 def allocation(config, store):
     saved = store.get("allocation") or {}
     share = config.daytrade_capital_share
     # Without saved settings the previous daily/day-trading split applies; newer bots start at 0.
-    weights = {"daily": round((1 - share) * 100), "daytrade": round(share * 100), "loop": 0, "loop_day": 0}
+    weights = {"daily": round((1 - share) * 100), "daytrade": round(share * 100), "loop": 0, "loop_day": 0, "scalp": 0}
     weights.update({k: v for k, v in (saved.get("weights") or {}).items() if k in BOTS})
     return {"capital_fraction": saved.get("capital_fraction", config.capital_fraction),
             "capital_cap": saved.get("capital_cap", config.capital),

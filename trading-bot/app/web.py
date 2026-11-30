@@ -495,6 +495,12 @@ def create_app(config, store, broker_factory=Alpaca):
             allocation={**allocation(config, store), "budget": budget, "gross_fraction": sizing.settings(config, store)["gross_fraction"],
                         "position_fraction": sizing.settings(config, store)["position_fraction"]} if parallel else None,
             market_regime=store.get("market_regime:alpaca"),
+            scalper=({"rows": contexts["scalp"][1].get("scalp_rows", []), "models": contexts["scalp"][1].get("scalp_models"),
+                      "training": contexts["scalp"][1].get("training"),
+                      "entries_enabled": contexts["scalp"][1].get("entries_enabled", False),
+                      "settings": {k: getattr(config, "scalp_" + k) for k in ("horizon", "min_profit", "atr_mult", "stop_ratio",
+                                   "min_probability", "cost", "max_positions", "max_entries", "trade_unvalidated")}}
+                     if "scalp" in contexts else None),
             loop=loop_state(equity), news_report=store.get("news_report"),
             readonly={"enabled": bool(config.readonly_token), "problem": config.readonly_problem, "limit": config.readonly_daily_limit,
                       "used_today": (store.get("readonly_usage") or {}).get("count", 0)

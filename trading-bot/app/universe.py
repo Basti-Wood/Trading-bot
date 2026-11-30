@@ -7,6 +7,8 @@ from .store import utcnow
 
 
 def active_symbols(config, store):
+    if config.scalp:
+        return list(config.scalp_symbols)
     if config.loop:
         # Fixed symbols of activated versions, or the other bots' list plus the user's holdings for "LISTE" versions.
         from .loop import active_versions, version_symbols

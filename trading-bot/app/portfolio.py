@@ -1,13 +1,14 @@
-"""Coordinate four stock strategies under shared account/order limits."""
+"""Coordinate the Alpaca stock strategies under shared account/order limits."""
 from dataclasses import replace
 import threading
 
 from . import loop
 from .allocation import NAMES, bot_share
 from .engine import Engine
+from .scalper import ScalpEngine
 from .store import StrategyStore, utcnow
 
-STRATEGIES = ("daily", "daytrade", "loop", "loop_day")
+STRATEGIES = ("daily", "daytrade", "loop", "loop_day", "scalp")
 
 
 def strategy_contexts(config, store):
@@ -34,7 +35,7 @@ class PortfolioEngine:
         if store.get("trading_mode", "daily") != "daily":
             raise ValueError("Use your daily DATA_DIR for parallel mode; this directory is a standalone daytrade journal")
         self.config, self.store = config, store
-        self.engines = [Engine(cfg, state) for cfg, state in strategy_contexts(config, store)]
+        self.engines = [(ScalpEngine if cfg.scalp else Engine)(cfg, state) for cfg, state in strategy_contexts(config, store)]
         self.broker = self.engines[0].broker
         self.research_lock = threading.Lock()
         for engine in self.engines:
