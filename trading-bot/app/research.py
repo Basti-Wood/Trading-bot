@@ -43,7 +43,7 @@ class Research:
         return self.selected_models
 
     def news(self, symbol, alpaca=None, limit=8, first_id=1):
-        start = self.as_of - (timedelta(hours=2) if self.config.intraday else timedelta(days=3))
+        start = self.as_of - timedelta(days=3)
         found, errors = [], []
         try:
             items = alpaca[symbol] if alpaca is not None else Alpaca(self.config).request("GET", "/v1beta1/news", data=True,
@@ -241,12 +241,10 @@ def news_vote(forecast, research, now):
 
 
 def ballots(forecast, research=None, now=None):
-    """Three prediction models plus LLM news (daily) or the rule-based playbook (intraday)."""
+    """Three prediction models plus the LLM news vote."""
     now = now or datetime.now(timezone.utc)
     votes = {m.get("name", m.get("id")): m.get("signal", "HOLD") for m in forecast.get("models", [])}
-    if forecast.get("trading_mode") == "daytrade":
-        votes["Day-trading playbook"] = (forecast.get("playbook") or {}).get("signal", "HOLD")
-    elif forecast.get("news", True):
+    if forecast.get("news", True):
         # Books without a news source (Trading 212's non-US listings) have only the three models.
         votes["LLM news"] = news_vote(forecast, research, now)
     return votes

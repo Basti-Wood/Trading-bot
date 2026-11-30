@@ -12,7 +12,6 @@ the model did not see, by simulating exactly these trades with SCALP_COST_USD pe
 and slippage. Only stocks whose simulated trades made money after costs may buy that day.
 Long only: a predicted fall means "no trade", never a short sale.
 """
-import math
 import threading
 import time
 
@@ -25,9 +24,20 @@ from sklearn.preprocessing import StandardScaler
 from . import streak
 from .bar_cache import BarCache
 from .broker import Alpaca
-from .daytrade import NY, OPEN_MINUTE, regular
 from .execution import Executor
 from .store import utcnow
+
+NY = "America/New_York"
+OPEN_MINUTE = 9 * 60 + 30
+
+def regular(frame):
+    """Regular-session bars only (09:30 to 16:00 New York time)."""
+    if frame is None or frame.empty:
+        return frame
+    local = frame.index.tz_convert(NY)
+    minutes = local.hour * 60 + local.minute
+    return frame[(minutes >= OPEN_MINUTE) & (minutes < 16 * 60)]
+
 
 FEATURES = ["r1", "r3", "r5", "r15", "vwap_gap", "ema_gap", "range_pos", "vol_ratio", "minute"]
 ENTRY_START, ENTRY_END = 15, 360      # minutes after the open: 09:45 to 15:30 New York time
@@ -249,7 +259,12 @@ class ScalpEngine:
         acted = not allow_action
         equity = float(account["equity"])
         prior = float(account.get("last_equity") or equity)
-        loss_breach = (prior > 0 and equity <= prior * (1 - self.config.daily_loss)) or self.store.get("loss_halt_day") == day
+        loss_breach = prior > 0 and equity <= prior * (1 - self.config.daily_loss)
+        if loss_breach:
+            # Same account-wide halt as the other bots: no new buys today; switching back on is manual.
+            self.store.set("loss_halt_day", day)
+            self.store.set("entries_enabled", False)
+        loss_breach = loss_breach or self.store.get("loss_halt_day") == day
         close = pd.Timestamp(clock["next_close"]) if clock.get("next_close") else None
         remaining = (close - now).total_seconds() / 60 if clock["is_open"] and close is not None else 0
         minutes = local.hour * 60 + local.minute - OPEN_MINUTE

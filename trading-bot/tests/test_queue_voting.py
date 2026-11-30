@@ -182,18 +182,14 @@ class QueuedOrderTests(DecisionFixture):
             headers={'X-Bot-Control': 'dashboard'}).status_code, 200)
 
 
-class IntradayQueueTests(DecisionFixture):
-    mode = 'daytrade'
-
-    def test_intraday_cannot_queue_overnight(self):
-        self.prediction('BUY', news='HOLD')
-        self.broker.clock.return_value.update(is_open=False, next_open='2026-10-16T13:30:00Z')
-        self.decision()
-        self.broker.submit.assert_not_called()
-        result = self.engine.executor.execute('SPY', 'BUY', '2026-10-16', self.broker.account(), [], [],
-                                              queued_for_open=True, reference_price=100.)
+class ScalperQueueTests(TempCase):
+    def test_scalper_cannot_queue_overnight(self):
+        from app.execution import Executor
+        from app.store import StrategyStore
+        executor = Executor(replace(self.cfg, trading_mode='scalp', coordinated=True), StrategyStore(self.store, 'scalp'), Mock(base='paper'))
+        result = executor.execute('SPY', 'BUY', '2026-10-16', {'status': 'ACTIVE'}, [], [], queued_for_open=True, reference_price=100.)
         self.assertIn('Only daily buy orders', result)
-        self.broker.submit.assert_not_called()
+        executor.broker.submit.assert_not_called()
 
 
 class CompletedSessionTests(TempCase):

@@ -1,6 +1,5 @@
 from dataclasses import replace
 import json
-import time
 from unittest.mock import Mock, patch
 
 from app.config import Config
@@ -108,55 +107,6 @@ class ResearchScheduleTests(TempCase):
         self.tick(engine, [forecast('SPY', '2026-10-15T04:00:00Z'), forecast('QQQ')])
         self.assertEqual(self.calls, [['SPY'], ['QQQ'], ['SPY']])
 
-    def test_daytrade_never_calls_the_llm(self):
-        engine = self.engine('daytrade')
-        self.tick(engine, [forecast('SPY')])
-        self.assertEqual(self.calls, [])
-        self.assertIn('not used for day trading', self.store.get('research_status')['status'])
-
-
-class DaytradeExitTests(DecisionFixture):
-    mode = 'daytrade'
-
-    def hold(self, pnl, started='2026-10-15T13:44:00Z', peak=None):
-        self.position(pnl=pnl)
-        record = {'entry_id': 'original-entry', 'started_at': started}
-        if peak is not None:
-            record['peak'] = peak
-        self.store.set('daytrade_position:SPY', record)
-
-    def test_trailing_stop_locks_in_profit(self):
-        self.hold('.003', peak=.008)
-        self.prediction('BUY')
-        forecast = self.decision()
-        self.assertEqual(forecast['action'], 'SELL')
-        self.assertIn('Trailing profit stop', forecast['reason'])
-
-    def test_peak_is_tracked_while_trade_runs(self):
-        self.hold('.007')
-        self.prediction('HOLD')
-        self.decision()
-        self.assertEqual(self.store.get('daytrade_position:SPY')['peak'], .007)
-        self.broker.submit.assert_not_called()
-
-    def test_winner_keeps_running_while_votes_stay_bullish(self):
-        self.hold('.002', started='2026-10-15T13:20:00Z')
-        self.prediction('BUY')
-        self.assertEqual(self.decision()['action'], 'HOLD')
-        self.broker.submit.assert_not_called()
-
-    def test_winner_extension_ends(self):
-        self.hold('.002', started='2026-10-15T12:40:00Z')
-        self.prediction('BUY')
-        forecast = self.decision()
-        self.assertEqual(forecast['action'], 'SELL')
-        self.assertIn('extension used up', forecast['reason'])
-
-    def test_loser_exits_at_holding_period_even_when_bullish(self):
-        self.hold('-.002', started='2026-10-15T13:20:00Z')
-        self.prediction('BUY')
-        self.assertEqual(self.decision()['action'], 'SELL')
-
 
 class PercentSizingTests(TempCase):
     def buy(self, equity, symbol, price=100., fractionable=True, **options):
@@ -224,8 +174,7 @@ class BotManagedExitTests(DecisionFixture):
 
 
 class VoteConfigTests(TempCase):
-    def test_vote_and_trail_settings_are_bounded(self):
-        for options in ({'min_votes': 1}, {'min_votes': 5}, {'daytrade_trail_gap': .01, 'daytrade_trail_trigger': .005},
-                        {'daytrade_run_minutes': 10, 'daytrade_hold_minutes': 15}):
+    def test_vote_settings_are_bounded_and_removed_modes_refused(self):
+        for options in ({'min_votes': 1}, {'min_votes': 5}, {'trading_mode': 'daytrade'}, {'trading_mode': 'loop_day'}):
             with self.assertRaises(ValueError):
                 Config(**options)

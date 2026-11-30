@@ -154,7 +154,7 @@ def stock(config, store, contexts, symbol, secondary=None):
             view.update(models=models(prediction or forecast), horizon=(prediction or {}).get("horizon"),
                         forecast_accuracy=accuracy(cfg, state, symbol))
             research = state.get(f"research:{symbol}")
-            if research and not cfg.intraday:
+            if research:
                 view["news"] = {"vote": research.get("action"), "at": research.get("at"),
                                 "rationale_text": clip(((research.get("opinions") or [{}])[0]).get("rationale"), 600),
                                 "headlines_text": [clip(s.get("title"), 180) for s in (research.get("sources") or [])[:6]]}

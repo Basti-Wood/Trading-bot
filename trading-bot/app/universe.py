@@ -3,6 +3,7 @@ import math
 import re
 import time
 import pandas as pd
+from .allocation import BOTS
 from .store import utcnow
 
 
@@ -25,7 +26,7 @@ def watched_symbols(config, store, positions=()):
         return []
     return [p["symbol"] for p in positions if p.get("asset_class", "us_equity") == "us_equity"
             and re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", p.get("symbol", "")) and float(p.get("qty") or 0) > 0
-            and store.owner(p["symbol"]) not in {"daily", "daytrade", "loop", "loop_day"}]
+            and store.owner(p["symbol"]) not in BOTS]
 
 
 def monitored_symbols(config, store, positions=(), orders=()):

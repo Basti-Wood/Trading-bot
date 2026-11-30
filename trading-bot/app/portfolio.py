@@ -8,7 +8,9 @@ from .engine import Engine
 from .scalper import ScalpEngine
 from .store import StrategyStore, utcnow
 
-STRATEGIES = ("daily", "daytrade", "loop", "loop_day", "scalp")
+STRATEGIES = ("daily", "loop", "scalp")
+# Removed bots; positions they still own pass to the scalper, which closes them (they were all day trades).
+RETIRED = ("daytrade", "loop_day")
 
 
 def strategy_contexts(config, store):
@@ -29,12 +31,15 @@ class PortfolioEngine:
     def __init__(self, config, store):
         if config.trading_mode != "both":
             raise ValueError("PortfolioEngine requires TRADING_MODE=both")
-        # The existing daily namespace/journal stays intact; intraday state gets
-        # its own namespace in the same database. Never reinterpret a standalone
-        # daytrade journal as a daily book.
+        # The existing daily namespace/journal stays intact; the other bots get their own
+        # namespaces in the same database. Never reinterpret another standalone journal as a daily book.
         if store.get("trading_mode", "daily") != "daily":
-            raise ValueError("Use your daily DATA_DIR for parallel mode; this directory is a standalone daytrade journal")
+            raise ValueError("Use your daily DATA_DIR for parallel mode; this directory holds another standalone journal")
         self.config, self.store = config, store
+        moved = store.transfer_owners(RETIRED, "scalp")
+        if moved:
+            store.event("decision", {"symbol": ", ".join(moved), "action": "SELL", "risk_exit": True,
+                                     "reason": "Position eines entfernten Tageshandels-Bots; der Scalper schließt sie"})
         self.engines = [(ScalpEngine if cfg.scalp else Engine)(cfg, state) for cfg, state in strategy_contexts(config, store)]
         self.broker = self.engines[0].broker
         self.research_lock = threading.Lock()
@@ -126,7 +131,7 @@ class PortfolioEngine:
             # Name the failing bot and its error; the other bots keep running.
             "message": "Error in " + "; ".join(f"{NAMES.get(mode, mode)}: {message}" for mode, message in dict(failed).items())
                        + " (other bots keep running)" if failed else
-                       "Prediction, day trading and trading-loop running together; shared account limits",
+                       "Prediction-Bot, Trading-Loop and Scalper running together; shared account limits",
             "at": utcnow()})
 
     def run(self):

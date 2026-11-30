@@ -21,8 +21,6 @@ import numpy as np
 import pandas as pd
 
 REPORT_DAYS = 7
-# Intraday reports are re-tuned hourly; one from before today's session is still acceptable.
-INTRADAY_REPORT_DAYS = 1
 CHART_BARS = 130
 
 
@@ -63,17 +61,12 @@ def report_entries(path, loop_dir, stresstest):
     return {report.get("symbol"): report}
 
 
-def intraday(data):
-    return bool(len(data)) and bool((data.index != data.index.normalize()).any())
-
-
 def usable(entry, data):
     """Only tuned entries (stresstest.pruefe) whose test reaches the current data are reused."""
     try:
-        limit = INTRADAY_REPORT_DAYS if intraday(data) else REPORT_DAYS
         return (entry.get("methode") in {"walk_forward", "fuenf_jahre"} and entry.get("ergebnis") in {"gruen", "rot"}
                 and isinstance(entry.get("parameter"), dict)
-                and (data.index[-1].normalize() - pd.Timestamp(entry["bis"]).normalize()).days <= limit)
+                and (data.index[-1].normalize() - pd.Timestamp(entry["bis"]).normalize()).days <= REPORT_DAYS)
     except (AttributeError, KeyError, TypeError, ValueError):
         return False
 
@@ -87,7 +80,7 @@ def chart(live, data):
     """Recent daily candles with the strategy's own indicators and trades, for the dashboard."""
     strategy = live._strategy
     start = len(data) - min(CHART_BARS, len(data))
-    label = "%Y-%m-%dT%H:%M" if intraday(data) else "%Y-%m-%d"
+    label = "%Y-%m-%d"
     days = [d.strftime(label) for d in data.index[start:]]
     bars = [{"at": day, **{k.lower(): finite(row[k]) for k in ("Open", "High", "Low", "Close")}}
             for day, (_, row) in zip(days, data.iloc[start:].iterrows())]
@@ -123,7 +116,7 @@ def run(module, data, stresstest, Backtest, symbol="", reports=None):
             entry, _, _ = stresstest.pruefe(module, data)
         values = entry["parameter"]
         if hasattr(stresstest, "strategie_klasse"):
-            # Same class as the stress test: intraday strategies are flat before every close.
+            # Same strategy class and settings as the stress test.
             _, live = stresstest.backtest(module, data, values, finalize=False)
         else:
             with stresstest.parameter(module, values):

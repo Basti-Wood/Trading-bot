@@ -102,6 +102,16 @@ class Store:
             if strategy == "daily":
                 db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (f"owned:{symbol}", json.dumps(owned)))
 
+    def transfer_owners(self, retired, successor):
+        """Hand positions of removed strategies to another one; returns the symbols moved."""
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("SELECT key, value FROM state WHERE key LIKE 'position_owner:%'").fetchall()
+            moved = [key.split(":", 1)[1] for key, value in rows if json.loads(value) in retired]
+            for symbol in moved:
+                db.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (f"position_owner:{symbol}", json.dumps(successor)))
+        return moved
+
     def update_order(self, client_id, body):
         with self.db() as db:
             db.execute("UPDATE orders SET body=? WHERE client_id=?", (json.dumps(body), client_id))
