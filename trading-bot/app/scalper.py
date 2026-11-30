@@ -164,7 +164,7 @@ class ScalpEngine:
         self.latest = {}               # symbol -> probability and levels from the last closed bar
         self.cache = BarCache()
         self.train_thread = self.data_thread = None
-        self.last_data = 0.
+        self.last_data = self.last_training = 0.
         self.store.set("entries_enabled", False)
 
     def training_tick(self, allow_start=True):
@@ -178,14 +178,14 @@ class ScalpEngine:
     def train_tick(self, day):
         if self.model_day == day or self.train_thread and self.train_thread.is_alive():
             return
-        if time.time() - (self.store.get("scalp_train_attempt") or 0) < 600:
-            return
-        self.store.set("scalp_train_attempt", time.time())
+        if time.time() - self.last_training < 600:
+            return  # In memory on purpose: after a restart the models are gone and must be trained at once.
+        self.last_training = time.time()
 
         def work():
             now = pd.Timestamp.now(tz="UTC")
             opening = pd.Timestamp(f"{day} 09:30", tz=NY).tz_convert("UTC")
-            models, summary = {}, {}
+            models, summary, loaded = {}, {}, 0
             self.store.set("training", {"status": "running", "message": "Scalper lernt aus den letzten Sitzungen", "at": utcnow()})
             for symbol in self.config.scalp_symbols:
                 if self.stop.is_set():
@@ -195,6 +195,7 @@ class ScalpEngine:
                     bars = self.broker.multi_bars([symbol], "1Min", now - pd.Timedelta(days=TRAIN_DAYS), end=min(now, opening)).get(symbol)
                     if bars is None:
                         raise ValueError("no one-minute bars")
+                    loaded += 1
                     result = train(self.config, bars[bars.index < opening])
                     # Unvalidated models trade only on a paper account with SCALP_PAPER_TRADE_UNVALIDATED=true.
                     research = self.config.scalp_trade_unvalidated and self.config.paper
@@ -202,9 +203,14 @@ class ScalpEngine:
                     summary[symbol] = {k: result[k] for k in ("tradable", "validation", "reason", "sessions", "trained_through")}
                 except Exception as exc:
                     summary[symbol] = {"tradable": False, "reason": str(exc)[:200]}
+            self.store.set("scalp_models", {"day": day, "symbols": summary, "at": utcnow()})
+            if not loaded:
+                # No data at all (e.g. Alpaca unreachable): try again in 10 minutes instead of idling all day.
+                self.store.set("training", {"status": "failed", "at": utcnow(), "message": "Keine Minutenkerzen erhalten; "
+                               "neuer Versuch in 10 Minuten. " + next(iter(summary.values()), {}).get("reason", "")})
+                return
             self.models, self.model_day = models, day
             tradable = sum(bool(s.get("tradable")) for s in summary.values())
-            self.store.set("scalp_models", {"day": day, "symbols": summary, "at": utcnow()})
             self.store.set("training", {"status": "complete", "at": utcnow(),
                                         "message": f"{tradable} von {len(summary)} Aktien im Test profitabel nach Kosten"})
         self.train_thread = threading.Thread(target=work, name="scalper-training", daemon=True)

@@ -1,9 +1,8 @@
 """Recent bars per symbol, fetched in full once per day and then only from the last cached bar on.
 
-Without it the Intraday-Loop reloaded 90 days of bars for every stock after every bar (and the
-day-trading playbook a whole day of 1-minute bars every 30 seconds): about 200,000 bars per round,
-enough to hit the data API's page limit and leave the bot without data.
-The full reload each day keeps split/dividend adjustments ("adjustment": "all") consistent.
+The Scalper asks for today's one-minute bars every 30 seconds; without the cache each request would
+reload the whole session for every stock. The full reload each day keeps split/dividend adjustments
+("adjustment": "all") consistent.
 """
 import pandas as pd
 

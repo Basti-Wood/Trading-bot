@@ -10,7 +10,7 @@ Trading 212 now has **two strategies**: daily predictions from Ridge, Extra Tree
 
 Alpaca and Trading 212 share **one training-process slot** with the existing memory/time watchdog. Training cannot block either broker's risk polling. One failed strategy does not stop the other strategy receiving validated data. Broker-held stops are added for filled shares, and exits remain pending across stop cancellation even if the forecast changes.
 
-The free feed supports the daily strategies. Alpaca continues to run its US intraday prediction/playbook and intraday strategy-file loop. Intraday strategy files are not evaluated against Trading 212 daily candles. The Yahoo service is unofficial and can be delayed or unavailable; listing-identity, quote-age, limit-order and session checks remain in force.
+The free feed supports the daily strategies. Intraday strategy files are not evaluated against Trading 212 daily candles (and no bot trades them on Alpaca either; the Scalper does US day trading). The Yahoo service is unofficial and can be delayed or unavailable; listing-identity, quote-age, limit-order and session checks remain in force.
 
 The Trading 212 dashboard displays the three model votes, training errors, validation/freshness and decision reason per stock. Its read-only API includes the prediction book too. The six combined/separate money and return figures are unchanged. Existing loop positions/journals are retained; prediction state has its own namespace in the isolated Trading 212 database. Entries restart paused, while data collection and training start automatically when configured.
 
@@ -30,7 +30,7 @@ Alpaca retains prediction, day trading and the trading-loop. Trading 212 adds a 
 
 No credentials are included or requested through the dashboard. The instrument JSON contains public identifiers only. Its example ticker is deliberately a placeholder until verified against your account metadata.
 
-Only the **daily** Trading-Loop versions run on Trading 212 (intraday `ZEITRAHMEN` versions stay with Alpaca's Intraday-Loop). Use `SYMBOL = "LISTE"`: the stress test downloads US data only, so a version written for one Trading 212 ticker cannot get a report. For each mapped listing the bot tests and self-tunes the strategy itself on the Twelve Data candles (walk-forward as in the stress test), which needs at least about 900 completed daily candles. The Trading-Loop section shows these rows as "Trading 212", with their own candle chart in the listing's currency; "Alle neu testen" also refreshes them. The read-only GPT API includes the Trading 212 account, decisions and orders.
+Only **daily** Trading-Loop versions run (intraday `ZEITRAHMEN` versions are not activatable). Use `SYMBOL = "LISTE"`: the stress test downloads US data only, so a version written for one Trading 212 ticker cannot get a report. For each mapped listing the bot tests and self-tunes the strategy itself on the Twelve Data candles (walk-forward as in the stress test), which needs at least about 900 completed daily candles. The Trading-Loop section shows these rows as "Trading 212", with their own candle chart in the listing's currency; "Alle neu testen" also refreshes them. The read-only GPT API includes the Trading 212 account, decisions and orders.
 
 ## Orders and risk
 

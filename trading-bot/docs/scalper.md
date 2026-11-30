@@ -16,7 +16,8 @@ A simple Alpaca bot for many short trades a day on a fixed list of very liquid s
    - the stock has had fewer than `SCALP_MAX_ENTRIES_PER_STOCK` buys today,
    - at least 2 minutes have passed since its last trade.
 5. **The buy is a bracket order.** The take-profit and the stop sit at Alpaca, measured from the ask actually paid. The bot sells whatever is still open after the hold time, and everything 10 minutes before the close. Buys that don't fill within a minute are cancelled.
-6. The usual limits still apply. Position size follows the dashboard percentages, the losing-streak pause, the account daily-loss halt and the market posture (`docs/sizing-and-risk.md`). Long only: a predicted fall means "no trade".
+6. If no one-minute data arrives in the morning (for example Alpaca is unreachable), training is retried every 10 minutes instead of idling for the day. After a restart the models are trained again straight away.
+7. The usual limits still apply. Position size follows the dashboard percentages, the losing-streak pause, the account daily-loss halt and the market posture (`docs/sizing-and-risk.md`). Long only: a predicted fall means "no trade".
 
 ## What to expect
 
@@ -35,6 +36,10 @@ To watch it trade anyway on the **paper** account, set `SCALP_PAPER_TRADE_UNVALI
 Notes:
 - With the free IEX feed, quotes and one-minute bars come from one exchange only, so spreads can look wider and bars thinner than the real market. `ALPACA_DATA_FEED=sip` (paid) gives the full market.
 - Accounts under $25,000 may hit the broker's pattern-day-trading limits; check Alpaca's current rules.
+
+## Chart
+
+The Scalper panel has a one-minute candle chart per stock: today's closed candles, VWAP, EMA 9 and EMA 21, the current take-profit and stop (dashed), and the Scalper's fills, including take-profit and stop legs that Alpaca filled.
 
 ## Switching it on
 

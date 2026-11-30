@@ -128,6 +128,25 @@ class EngineTests(TempCase):
         payload = self.broker.submit.call_args.args[0]
         self.assertEqual((payload["side"], payload["type"]), ("sell", "market"))
 
+    def test_a_day_without_any_data_is_retried_and_a_restart_trains_at_once(self):
+        engine = scalper.ScalpEngine(self.cfg, StrategyStore(self.store, "scalp"), broker=self.broker)
+        self.broker.multi_bars.side_effect = ConnectionError("Alpaca unreachable")
+        engine.train_tick("2026-10-15")
+        engine.train_thread.join(5)
+        self.assertIsNone(engine.model_day)
+        self.assertEqual(engine.store.get("training")["status"], "failed")
+        engine.last_training = 0  # ten minutes later
+        self.broker.multi_bars.side_effect = None
+        self.broker.multi_bars.return_value = {"AAA": session_bars(days=12)}
+        engine.train_tick("2026-10-15")
+        engine.train_thread.join(30)
+        self.assertEqual(engine.model_day, "2026-10-15")
+        self.assertEqual(engine.store.get("training")["status"], "complete")
+        restarted = scalper.ScalpEngine(self.cfg, StrategyStore(self.store, "scalp"), broker=self.broker)
+        restarted.train_tick("2026-10-15")
+        self.assertIsNotNone(restarted.train_thread)
+        restarted.train_thread.join(30)
+
     def test_an_unfilled_buy_is_canceled_after_a_minute(self):
         self.signal()
         self.engine.cycle(self.snapshot())

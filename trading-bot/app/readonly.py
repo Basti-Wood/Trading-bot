@@ -116,6 +116,11 @@ def summary(config, store, contexts, now=None, secondary=None, money=None):
             # The loops evaluate their versions' stocks, which may differ from the scanner list.
             symbols = [s for record in loop.active_versions(state).values() for s in loop.version_symbols(cfg, state, record)]
         rows = []
+        if cfg.scalp:
+            symbols = []  # The scalper's own per-stock rows below; it makes no daily forecasts.
+            rows = [{"symbol": r["symbol"], "action": r.get("action"), "reason_text": clip(r.get("reason")),
+                     "probability_take_profit_first": r.get("probability"),
+                     "passed_morning_test": (r.get("model") or {}).get("tradable")} for r in state.get("scalp_rows", [])]
         for symbol in list(dict.fromkeys(symbols))[:MAX_SYMBOLS]:
             forecast = state.get(f"forecast:{symbol}")
             if not forecast and not cfg.loop:
