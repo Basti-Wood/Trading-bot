@@ -13,7 +13,6 @@ import pandas as pd
 import requests
 
 from .broker import Alpaca, BrokerError
-from .store import utcnow
 from .trading212 import Trading212, number
 
 

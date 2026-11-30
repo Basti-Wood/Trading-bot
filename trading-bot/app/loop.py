@@ -1,8 +1,8 @@
 """Tested stock strategies: activate versions, rank their verdicts per stock.
 
-Versions on daily candles run in the Trading-Loop bot ("loop"); versions that declare an
-intraday ZEITRAHMEN (5Min, 15Min, 30Min, 1Hour) run in the Intraday-Loop bot ("loop_day"),
-which signals after every completed bar and is flat before each close.
+Versions on daily candles run in the Trading-Loop bot ("loop"). Versions with an intraday
+ZEITRAHMEN can still be stress-tested in the trading-loop folder, but no bot trades them any more
+(the Scalper took over day trading).
 
 Activation validates file hashes and risk settings. Each stock's own backtest decides
 entry eligibility; a list-wide result never gates a stock. The best green version
@@ -38,12 +38,7 @@ RETEST_HOUR = 8
 RETEST_TIMEOUT = 1200
 # Re-run on schedule: tested versions whose file is unchanged (edited files may be work in progress).
 RETESTABLE = ("bereit", "gruen", "rot", "veraltet")
-# Intraday versions: bar length in minutes. stresstest.py loads about 60 sessions of these bars.
-TIMEFRAMES = {"5Min": 5, "15Min": 15, "30Min": 30, "1Hour": 60}
 DAILY = "1Day"
-INTRADAY_HISTORY_DAYS = 90
-# Intraday versions are re-tuned this often during the session, besides the morning run.
-INTRADAY_RETEST_MINUTES = 60
 
 
 def available(config):
@@ -94,11 +89,6 @@ def declared_symbol(path):
     return declared(path, "SYMBOL")
 
 
-def bot_for(timeframe):
-    """Which bot trades a version: intraday candles go to the Intraday-Loop."""
-    return "loop_day" if timeframe in TIMEFRAMES else "loop"
-
-
 def strategy_path(config, version):
     """Resolve a version name to its file; names never become free-form paths."""
     if not isinstance(version, str) or not VERSION.fullmatch(version) or not available(config):
@@ -136,9 +126,10 @@ def version_info(config, path, rules=None):
         status, note = "bereit", "Getestet; jede Aktie entscheidet einzeln"
     if not (symbol == LIST or isinstance(symbol, str) and INSTRUMENT.fullmatch(symbol)):
         status, note = "nicht_handelbar", "Nur Aktien und ETFs mit gültiger Instrument-ID werden unterstützt"
-    elif timeframe != DAILY and timeframe not in TIMEFRAMES:
-        status, note = "nicht_handelbar", f"ZEITRAHMEN muss {', '.join(TIMEFRAMES)} sein (oder fehlen für Tageskerzen)"
-    return {**info, "status": status, "note": note, "tradable": status == "bereit" and rules["ok"], "bot": bot_for(timeframe)}
+    elif timeframe != DAILY:
+        status, note = "nicht_handelbar", ("Intraday-Strategie: der Bot handelt nur Tageskerzen (Tageshandel macht der Scalper); "
+                                            "im Stresstest lässt sie sich weiter prüfen")
+    return {**info, "status": status, "note": note, "tradable": status == "bereit" and rules["ok"]}
 
 
 def catalogue(config):
@@ -151,7 +142,7 @@ def catalogue(config):
     return sorted(versions, key=lambda v: (v["idea"], v["number"]))
 
 
-def retest_targets(config, version=None, include_changed=False, bot=None):
+def retest_targets(config, version=None, include_changed=False):
     """One named version (any status), or every version due for a re-run.
 
     The scheduled run skips edited files (they may be work in progress); "Alle neu testen" in the
@@ -161,7 +152,7 @@ def retest_targets(config, version=None, include_changed=False, bot=None):
         path = strategy_path(config, version)
         return [path.stem] if path else []
     due = (*RETESTABLE, "geaendert") if include_changed else RETESTABLE
-    return [v["version"] for v in catalogue(config) if v["status"] in due and (bot is None or v["bot"] == bot)]
+    return [v["version"] for v in catalogue(config) if v["status"] in due]
 
 
 def loop_python(config):
@@ -255,17 +246,6 @@ def daily_frame(bars):
     return frame[~frame.index.duplicated(keep="last")]
 
 
-def intraday_frame(bars, minutes):
-    """Completed regular-session bars in New York wall time, as stresstest.py loads them."""
-    frame = bars[["open", "high", "low", "close", "volume"]].rename(columns=str.capitalize)
-    local = frame.index.tz_convert("America/New_York")
-    start = local.hour * 60 + local.minute
-    keep = (start >= 9 * 60 + 30) & (start + minutes <= 16 * 60)
-    frame = frame[keep]
-    frame.index = local[keep].tz_localize(None)
-    return frame[~frame.index.duplicated(keep="last")]
-
-
 def evaluate(config, record, frames):
     """Test and signal one version on {symbol: bars} in a subprocess; returns per-symbol results."""
     path = strategy_path(config, record["version"])
@@ -274,9 +254,7 @@ def evaluate(config, record, frames):
     if file_hash(path) != record["sha256"]:
         raise ValueError(f"{record['version']} wurde nach dem Aktivieren geändert; neu testen und neu aktivieren")
     with tempfile.TemporaryDirectory() as folder:
-        minutes = TIMEFRAMES.get(record.get("timeframe"))
-        converted = {s: intraday_frame(b, minutes) if minutes else daily_frame(b) for s, b in frames.items()}
-        for symbol, frame in converted.items():
+        for symbol, frame in ((s, daily_frame(b)) for s, b in frames.items()):
             if len(frame):
                 frame.to_csv(Path(folder) / f"{symbol}.csv")
         try:
@@ -298,13 +276,9 @@ def evaluate(config, record, frames):
             continue
         close = float(bars["close"].iloc[-1])
         bar_at = bars.index[-1]
-        if minutes:
-            # The last completed regular-session bar the strategy saw (bot frames may hold extended hours).
-            bar_at = converted[symbol].index[-1].tz_localize("America/New_York").tz_convert("UTC")
-            close = float(converted[symbol]["Close"].iloc[-1])
         item = join_open_trade(config, item, close)
         results[symbol] = {**item, "bar_at": bar_at.isoformat(), "target_session": bars.attrs.get("target_session"),
-                           "timeframe": record.get("timeframe", DAILY),
+                           "timeframe": DAILY,
                            "market_timezone": bars.attrs.get("market_timezone", "America/New_York"),
                            "last_close": close if math.isfinite(close) else None}
     return {"version": record["version"], "sha256": record["sha256"], "symbols": results, "at": utcnow()}

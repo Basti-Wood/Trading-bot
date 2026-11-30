@@ -2,11 +2,9 @@
 
 Only immutable experience records are drawn (feedback.capture_forecast), so a forecast is shown
 exactly as the model made it before the outcome was known. A model's predicted price is the
-reference price times (1 + its predicted return):
-
-* daily: reference is the next session's open (the label's entry), target is the open one
-  session later; an unresolved forecast uses the latest completed close as an indicative reference.
-* intraday: reference is the close of the input five-minute bar, target the close 15 minutes later.
+reference price times (1 + its predicted return). The reference is the next session's open (the
+label's entry), the target the open one session later; an unresolved forecast uses the latest
+completed close as an indicative reference.
 
 Chart code never places orders; fills come from the order journal.
 """
@@ -16,7 +14,6 @@ import pandas as pd
 from .feedback import schema
 from .models import MODEL_NAMES
 
-NY = "America/New_York"
 DAILY_SESSIONS = 90
 NAMES = {**MODEL_NAMES, "ensemble": "Ensemble (Median)"}
 
@@ -34,28 +31,18 @@ def candle_rows(frame):
             for at, row in frame.iterrows()]
 
 
-def window(frame, intraday):
-    """Daily: the latest sessions. Intraday: the latest regular session's five-minute bars."""
+def window(frame):
+    """The latest daily sessions."""
     if frame is None or frame.empty:
         return frame
     frame = frame.sort_index()
-    frame = frame[~frame.index.duplicated(keep="last")]
-    if not intraday:
-        return frame.tail(DAILY_SESSIONS)
-    local = frame.index.tz_convert(NY)
-    minutes = local.hour * 60 + local.minute
-    regular = frame[(minutes >= 9 * 60 + 30) & (minutes < 16 * 60)]
-    if regular.empty:
-        return regular
-    day = regular.index.tz_convert(NY).date
-    return regular[day == day[-1]]
+    return frame[~frame.index.duplicated(keep="last")].tail(DAILY_SESSIONS)
 
 
 def points(config, store, symbol, bars):
     """Recorded forecasts inside the candle window, oldest first."""
     if bars is None or bars.empty:
         return []
-    intraday = config.intraday
     first = bars.index[0]
     out = []
     for record in reversed(store.experience(symbol, config.feed, schema(config))):
@@ -71,9 +58,7 @@ def points(config, store, symbol, bars):
             if reference is None or actual is None:
                 continue
             end = pd.Timestamp(outcome["label_end"])
-            # The candle that holds the target price: intraday the last bar of the horizon, daily the exit session.
-            target_at = end - pd.Timedelta(minutes=5) if intraday else end
-            item.update(reference_at=record["bar_at"] if intraday else outcome.get("entry_at"), target_at=target_at.isoformat(),
+            item.update(reference_at=outcome.get("entry_at"), target_at=end.isoformat(),
                         actual=reference * (1 + actual), actual_return=actual, reference_kind="entry")
         else:
             if bar_at not in bars.index:
@@ -81,8 +66,7 @@ def points(config, store, symbol, bars):
             reference = finite(bars.loc[bar_at, "close"])
             if reference is None:
                 continue
-            item.update(reference_at=record["bar_at"], reference_kind="close",
-                        target_at=(bar_at + pd.Timedelta(minutes=15)).isoformat() if intraday else None)
+            item.update(reference_at=record["bar_at"], reference_kind="close", target_at=None)
         item["reference"] = reference
         item["models"] = {name: {"return": value, "price": reference * (1 + value)}
                           for name, value in record["predictions"].items() if finite(value) is not None}
@@ -109,10 +93,10 @@ def fills(store, symbol, strategy, bars):
 
 
 def payload(config, store, symbol, frame, strategy, now):
-    bars = window(frame, config.intraday)
+    bars = window(frame)
     if bars is None:
         bars = pd.DataFrame(columns=["open", "high", "low", "close"])
-    return {"symbol": symbol, "strategy": strategy, "timeframe": "5Min" if config.intraday else "1Day",
-            "horizon": "15 Minuten" if config.intraday else "nächste Eröffnung bis zur Eröffnung danach",
+    return {"symbol": symbol, "strategy": strategy, "timeframe": "1Day",
+            "horizon": "nächste Eröffnung bis zur Eröffnung danach",
             "at": pd.Timestamp(now).isoformat(), "bars": candle_rows(bars), "names": NAMES,
             "forecasts": points(config, store, symbol, bars), "fills": fills(store, symbol, strategy, bars)}

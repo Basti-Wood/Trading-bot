@@ -16,7 +16,7 @@ def summary_key(config, symbol):
 
 
 def schema(config):
-    return 2 if config.intraday else FEATURE_SCHEMA
+    return FEATURE_SCHEMA
 
 
 def capture_forecast(config, store, forecast):
@@ -30,10 +30,8 @@ def capture_forecast(config, store, forecast):
     if captured.tzinfo is None or bar_at.tzinfo is None:
         raise ValueError("Learning snapshots require timezone-aware timestamps")
     # A forecast needs a completed input session, not an in-progress daily bar.
-    if config.intraday and captured < bar_at + pd.Timedelta(minutes=5):
-        raise ValueError("Forecast input bar is not complete")
     zone = forecast.get("market_timezone", "America/New_York")
-    if not config.intraday and captured.tz_convert(zone).date() <= bar_at.tz_convert(zone).date():
+    if captured.tz_convert(zone).date() <= bar_at.tz_convert(zone).date():
         complete = pd.Timestamp(forecast.get("input_complete_at")) if forecast.get("input_complete_at") else None
         if (complete is None or complete.tzinfo is None or captured < complete
                 or complete.tz_convert(zone).date() != bar_at.tz_convert(zone).date()
@@ -51,8 +49,6 @@ def capture_forecast(config, store, forecast):
 def resolve_outcomes(config, store, symbol, bars, now=None):
     """Resolve only complete target horizons, without replacing recorded inputs."""
     now = pd.Timestamp(now or utcnow())
-    if config.intraday:
-        return resolve_intraday(config, store, symbol, bars, now)
     zone = bars.attrs.get("market_timezone", "America/New_York")
     local_today = now.tz_convert(zone).date()
     completed = bars[bars.index.tz_convert(zone).date < local_today]
@@ -87,30 +83,6 @@ def resolve_outcomes(config, store, symbol, bars, now=None):
     return changed
 
 
-def resolve_intraday(config, store, symbol, bars, now):
-    completed = bars[bars.index + pd.Timedelta(minutes=5) <= now]
-    frame = dataset(completed, intraday=True)
-    changed = 0
-    for record in store.experience(symbol, config.feed, schema(config), status="pending"):
-        at = pd.Timestamp(record["bar_at"])
-        if at not in frame.index:
-            if len(completed) and completed.index[-1] >= at + pd.Timedelta(minutes=20):
-                changed += store.resolve_experience(record["id"], "excluded", {"reason": "Missing contiguous same-session horizon"})
-            continue
-        row = frame.loc[at]
-        # Accept only forecasts observed promptly after input close; future returns
-        # remain diagnostic close-to-close labels, not actual execution prices.
-        delay = (pd.Timestamp(record["captured_at"]) - (at + pd.Timedelta(minutes=5))).total_seconds()
-        if not 0 <= delay <= 90:
-            changed += store.resolve_experience(record["id"], "excluded", {"reason": "Forecast arrived too late for its intraday horizon"})
-            continue
-        changed += store.resolve_experience(record["id"], "resolved", {
-            **{k: float(row[k]) for k in ("target", "entry", "low_next", "high_next")},
-            "label_end": row.label_end.isoformat(), "source": "Alpaca completed five-minute bars", "feed": config.feed})
-    update_summary(config, store, symbol)
-    return changed
-
-
 def update_summary(config, store, symbol):
     records = store.experience(symbol, config.feed, schema(config))
     resolved = [r for r in records if r["status"] == "resolved"]
@@ -140,7 +112,7 @@ def replay_dataset(config, store, symbol, bars):
     Predictions are used only for forward scorekeeping; labels are market returns.
     Chronological splitting happens later, so recent outcomes remain out of fitting.
     """
-    frame = dataset(bars, intraday=config.intraday)
+    frame = dataset(bars)
     frame["sample_weight"] = 1.
     frame["is_feedback"] = False
     replayed = []

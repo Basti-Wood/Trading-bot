@@ -25,8 +25,7 @@ def forecast_quality(config, meta, forecast, now):
             return result('model_expired', 'Model expired; awaiting retraining for this stock', age_hours)
         input_age = (now - bar).total_seconds()
         data_age = (now - data).total_seconds()
-        if (not (300 <= input_age <= 390 if config.intraday else 0 <= input_age <= 7 * 86400)
-                or not 0 <= data_age <= (3 if config.intraday else 14) * 86400):
+        if not 0 <= input_age <= 7 * 86400 or not 0 <= data_age <= 14 * 86400:
             return result('stale_input', 'Market data or model is too old for this horizon', age_hours)
         return result('ready', age=age_hours)
     except (KeyError, TypeError, ValueError, OverflowError):

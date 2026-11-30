@@ -4,8 +4,7 @@ from pathlib import Path
 import psutil
 from flask import Flask, jsonify, request, send_from_directory
 from . import loop, readonly
-from .candles import snapshot, forecast_overlay
-from .daytrade import NY, session_open
+from .candles import day_chart, scalp_trades
 from . import sizing, streak
 from .allocation import BOTS, NAMES, allocation, bot_capital, bot_share, validate
 from .broker import Alpaca, BrokerError
@@ -21,7 +20,7 @@ from .trading212_engine import context as trading212_context
 from .trading212 import mappings as trading212_mappings
 
 MAX_LOOP_STRATEGIES = 10
-LOOP_BOTS = ("loop", "loop_day")
+LOOP_BOTS = ("loop",)
 # About 90 sessions of daily candles for the forecast chart.
 DAILY_LOOKBACK_DAYS = 140
 
@@ -170,7 +169,7 @@ def create_app(config, store, broker_factory=Alpaca):
         return steps
 
     def loop_bots():
-        """The trading-loop bots: daily candles ("loop") and intraday candles ("loop_day")."""
+        """The trading-loop bot (a list, so its state is handled like the other bots')."""
         return [(mode, *contexts[mode]) for mode in LOOP_BOTS if mode in contexts]
 
     def loop_state(equity):
@@ -181,7 +180,7 @@ def create_app(config, store, broker_factory=Alpaca):
         running, halts, peaks = [], [], []
         for version in versions:
             version["active"] = False
-            version["bot_available"] = version["bot"] in contexts
+            version["bot_available"] = "loop" in contexts
         for mode, mode_cfg, mode_state in loop_bots():
             active = loop.active_versions(mode_state)
             for version in versions:
@@ -218,8 +217,7 @@ def create_app(config, store, broker_factory=Alpaca):
                 "retest": state.get("loop_retest"),
                 "retest_requested": any(b["retest_requested"] for b in bots.values()),
                 "retest_running": any((b["retest"] or {}).get("status") == "running" for b in bots.values()),
-                "retest_hour": loop.RETEST_HOUR, "intraday_retest_minutes": loop.INTRADAY_RETEST_MINUTES,
-                "timeframes": list(loop.TIMEFRAMES)}
+                "retest_hour": loop.RETEST_HOUR}
 
 
     def loop_stock_rows(mode, cfg, state, running):
@@ -304,41 +302,33 @@ def create_app(config, store, broker_factory=Alpaca):
     def assets(name):
         return send_from_directory(root, name)
 
-    @app.get("/api/candles/<symbol>")
-    def candles(symbol):
+    @app.get("/api/scalper/chart/<symbol>")
+    def scalper_chart(symbol):
+        """Today's one-minute candles of a scalper stock with its current levels and fills."""
         if not loop.STOCK.fullmatch(symbol):
             return jsonify(error="Invalid stock symbol"), 400
-        if "daytrade" not in contexts:
-            return jsonify(error="Day trading is not enabled"), 409
-        cfg, state = contexts["daytrade"]
-        allowed = {*active_symbols(cfg, state), *state.get("monitor_symbols", [])}
-        if symbol not in allowed:
-            return jsonify(error="Stock is not monitored by the day-trading bot"), 404
+        if "scalp" not in contexts:
+            return jsonify(error="Der Scalper läuft nur mit TRADING_MODE=both"), 409
+        cfg, state = contexts["scalp"]
+        if symbol not in {*cfg.scalp_symbols, *state.owned_symbols()}:
+            return jsonify(error="Diese Aktie handelt der Scalper nicht"), 404
         now = pd.Timestamp.now(tz="UTC")
-        day = str(now.tz_convert(NY).date())
-        data = state.get(f"candles:{symbol}")
-        if not data or data.get("day") != day or (now - pd.Timestamp(data["at"])).total_seconds() > 60:
-            if not cfg.configured:
-                return jsonify(error="Configure Alpaca first"), 409
-            try:
-                broker = broker_factory(cfg)
-                sessions = broker.calendar(day, day)
-                session = next((r for r in sessions if r["date"] == day), None)
-                opening = session_open(now.tz_convert(NY).date())
-                closing = pd.Timestamp(f"{day} {session['close']}", tz=NY) if session else opening
-                frames = broker.multi_bars([symbol], "1Min", opening, end=min(now, closing)) if session and now > opening else {}
-                base = state.get(f"playbook_base:{symbol}")
-                if not base or base.get("day") != day:
-                    base = None
-                data = snapshot(symbol, frames.get(symbol), base, now, previous=data)
-                data["session_close"] = closing.isoformat() if session else None
-                state.set(f"candles:{symbol}", data)
-            except (BrokerError, ValueError, KeyError):
-                return jsonify(error="Candle data unavailable; will retry"), 502
-        prediction = state.get(f"prediction:{symbol}") or {}
-        quality = forecast_quality(cfg, state.get(f"model:{symbol}"), prediction, now)
-        return jsonify(**data, quality=quality,
-                       forecast=forecast_overlay(prediction, now, data.get("session_close")) if quality["ready"] else None)
+        cached = state.get(f"scalp_chart:{symbol}")
+        if cached and 0 <= (now - pd.Timestamp(cached["at"])).total_seconds() <= 30:
+            return jsonify(cached)
+        if not cfg.configured:
+            return jsonify(error="Configure Alpaca first"), 409
+        opening = pd.Timestamp(f"{now.tz_convert('America/New_York').date()} 09:30", tz="America/New_York").tz_convert("UTC")
+        try:
+            broker = broker_factory(cfg)
+            frame = broker.multi_bars([symbol], "1Min", opening, end=now).get(symbol) if now > opening else None
+            trades = scalp_trades(broker.closed_orders(symbol, opening)) if now > opening else []
+        except (BrokerError, ValueError, KeyError):
+            return jsonify(error="Kursdaten gerade nicht verfügbar; neuer Versuch gleich"), 502
+        row = next((r for r in state.get("scalp_rows", []) if r["symbol"] == symbol), None)
+        data = day_chart(symbol, frame, now, row, trades)
+        state.set(f"scalp_chart:{symbol}", data)
+        return jsonify(data)
 
     @app.get("/api/readonly/openapi.json")
     def readonly_schema():
@@ -367,15 +357,14 @@ def create_app(config, store, broker_factory=Alpaca):
         selected = request.args.get("strategy", "daily")
         if not loop.STOCK.fullmatch(symbol):
             return jsonify(error="Invalid stock symbol"), 400
-        if selected not in contexts or selected == "loop":
-            return jsonify(error="Forecast charts exist for the prediction and day-trading bots"), 400
+        if selected != "daily" or selected not in contexts:
+            return jsonify(error="Forecast charts exist for the Prediction-Bot only"), 400
         cfg, state = contexts[selected]
         if symbol not in {*active_symbols(cfg, state), *state.get("monitor_symbols", [])}:
             return jsonify(error="Stock is not monitored by this bot"), 404
         now = pd.Timestamp.now(tz="UTC")
         cached = state.get(f"prediction_bars:{symbol}")
-        ttl = 120 if cfg.intraday else 1800
-        if cached and (now - pd.Timestamp(cached["at"])).total_seconds() <= ttl:
+        if cached and (now - pd.Timestamp(cached["at"])).total_seconds() <= 1800:
             frame = pd.DataFrame(cached["bars"]).set_index("at") if cached["bars"] else None
             if frame is not None:
                 frame.index = pd.to_datetime(frame.index, utc=True)
@@ -383,12 +372,9 @@ def create_app(config, store, broker_factory=Alpaca):
             if not cfg.configured:
                 return jsonify(error="Configure Alpaca first"), 409
             try:
-                start = now - (pd.Timedelta(days=5) if cfg.intraday else pd.Timedelta(days=DAILY_LOOKBACK_DAYS))
-                frame = broker_factory(cfg).multi_bars([symbol], "5Min" if cfg.intraday else "1Day", start, end=now).get(symbol)
+                frame = broker_factory(cfg).multi_bars([symbol], "1Day", now - pd.Timedelta(days=DAILY_LOOKBACK_DAYS), end=now).get(symbol)
             except (BrokerError, ValueError, KeyError):
                 return jsonify(error="Price data unavailable; will retry"), 502
-            if frame is not None and cfg.intraday:
-                frame = frame[frame.index + pd.Timedelta(minutes=5) <= now]  # completed bars only
             rows = [] if frame is None else [{"at": at.isoformat(), **{k: float(row[k]) for k in ("open", "high", "low", "close")}}
                                              for at, row in frame.iterrows()]
             state.set(f"prediction_bars:{symbol}", {"at": now.isoformat(), "bars": rows})
@@ -495,6 +481,12 @@ def create_app(config, store, broker_factory=Alpaca):
             allocation={**allocation(config, store), "budget": budget, "gross_fraction": sizing.settings(config, store)["gross_fraction"],
                         "position_fraction": sizing.settings(config, store)["position_fraction"]} if parallel else None,
             market_regime=store.get("market_regime:alpaca"),
+            scalper=({"rows": contexts["scalp"][1].get("scalp_rows", []), "models": contexts["scalp"][1].get("scalp_models"),
+                      "training": contexts["scalp"][1].get("training"),
+                      "entries_enabled": contexts["scalp"][1].get("entries_enabled", False),
+                      "settings": {k: getattr(config, "scalp_" + k) for k in ("horizon", "min_profit", "atr_mult", "stop_ratio",
+                                   "min_probability", "cost", "max_positions", "max_entries", "trade_unvalidated")}}
+                     if "scalp" in contexts else None),
             loop=loop_state(equity), news_report=store.get("news_report"),
             readonly={"enabled": bool(config.readonly_token), "problem": config.readonly_problem, "limit": config.readonly_daily_limit,
                       "used_today": (store.get("readonly_usage") or {}).get("count", 0)
@@ -514,13 +506,11 @@ def create_app(config, store, broker_factory=Alpaca):
                        "training_memory_mb": cfg.training_memory_mb, "cpu_threads": 2, "gpu_memory_mb": 0},
             settings={"capital": cfg.sizing_capital(equity), "capital_fraction": cfg.capital_fraction, "capital_cap": cfg.capital,
                 "strategy_capital": cfg.sizing_capital(equity) * cfg.strategy_fraction, "position_fraction": cfg.position_fraction, "gross_fraction": cfg.gross_fraction,
-                "daytrade_strategies": cfg.daytrade_strategies,
-                "daily_loss": cfg.daily_loss, "stop_loss": cfg.effective_stop, "feed": cfg.feed,
+                "daily_loss": cfg.daily_loss, "stop_loss": cfg.stop_loss, "feed": cfg.feed,
                 "queue_daily_orders": cfg.queue_daily_orders,
-                "retrain_hours": cfg.retrain_hours, "model_max_age_hours": cfg.model_max_age_hours, "validation_bars": 390 if cfg.intraday else cfg.validation_bars,
+                "retrain_hours": cfg.retrain_hours, "model_max_age_hours": cfg.model_max_age_hours, "validation_bars": cfg.validation_bars,
                 "universe_mode": cfg.universe_mode, "scan_candidates": cfg.scan_candidates,
-                "poll_seconds": config.poll_seconds, "daytrade_max_positions": cfg.daytrade_max_positions,
-                "daytrade_hold_minutes": cfg.daytrade_hold_minutes, "daytrade_close_minutes": cfg.daytrade_close_minutes,
+                "poll_seconds": config.poll_seconds,
                 "cost_bps": cfg.cost_bps, "llm_url": cfg.llm_url, "min_votes": cfg.min_votes,
                 "llm_models": cfg.llm_models, "llm_configured": bool(cfg.llm_key)})
 
@@ -738,7 +728,7 @@ def create_app(config, store, broker_factory=Alpaca):
             return jsonify(error="Expected a JSON object"), 400
         cfg, state = contexts["loop"]
         action, version = body.get("action"), body.get("version")
-        bot = "loop"
+        active = loop.active_versions(state)
         if action == "activate":
             path = loop.strategy_path(cfg, version)
             if not path:
@@ -746,31 +736,20 @@ def create_app(config, store, broker_factory=Alpaca):
             info = loop.version_info(cfg, path)
             if not info["tradable"]:
                 return jsonify(error=f"{version} kann nicht aktiviert werden: {info['note'] if info['status'] != 'bereit' else loop.risk_rules(cfg)['message']}"), 409
-            bot = info["bot"]
-            if bot not in contexts:
-                return jsonify(error=f"Der Bot {NAMES.get(bot, bot)} läuft nicht"), 409
-            state = contexts[bot][1]
-            active = loop.active_versions(state)
             if version not in active and len(active) >= MAX_LOOP_STRATEGIES:
                 return jsonify(error=f"Höchstens {MAX_LOOP_STRATEGIES} Strategien gleichzeitig"), 409
             active[version] = {"version": version, "symbol": info["symbol"], "sha256": info["sha256"],
                                "timeframe": info["timeframe"], "activated_at": utcnow()}
             target = "die Aktienliste der Bots plus externe Aktien" if info["symbol"] == loop.LIST else info["symbol"]
-            message = (f"{version} prüft {target} im Paper-Modus ({NAMES[bot]}"
-                       f"{', ' + info['timeframe'] + '-Kerzen, flat vor Börsenschluss' if bot == 'loop_day' else ''}). "
-                       "Pro Aktie entscheidet die beste grüne aktive Version.")
+            message = f"{version} prüft {target} im Paper-Modus. Pro Aktie entscheidet die beste grüne aktive Version."
         elif action == "deactivate":
-            bot = next((mode for mode, _, mode_state in loop_bots() if version in loop.active_versions(mode_state)), None)
-            if not bot:
+            if version not in active:
                 return jsonify(error="Diese Version ist nicht aktiv"), 404
-            state = contexts[bot][1]
-            active = loop.active_versions(state)
             del active[version]
             message = f"{version} abgeschaltet; ihre offenen Positionen werden geschlossen"
         elif action == "reset_peak":
-            for _, _, mode_state in loop_bots():
-                mode_state.set("halt", None)
-                mode_state.set("equity_peak", None)
+            state.set("halt", None)
+            state.set("equity_peak", None)
             if secondary:
                 secondary.set("entries_enabled", False)
                 secondary.set("halt", None)
@@ -778,27 +757,22 @@ def create_app(config, store, broker_factory=Alpaca):
             store.event("control", {"action": "loop_reset_peak", "strategy": "loop"})
             return jsonify(ok=True, message="Höchststand zurückgesetzt. Einstiege bleiben pausiert, bis du sie einschaltest.")
         elif action == "retest":
-            path = loop.strategy_path(cfg, version) if version is not None else None
-            if version is not None and not path:
+            if version is not None and not loop.strategy_path(cfg, version):
                 return jsonify(error="Diese Strategie-Version gibt es nicht"), 404
-            if any(s.get("loop_retest_requested") or (s.get("loop_retest") or {}).get("status") == "running" for _, _, s in loop_bots()):
+            if state.get("loop_retest_requested") or (state.get("loop_retest") or {}).get("status") == "running":
                 return jsonify(error="Es läuft schon ein Stresstest. Warte, bis er fertig ist."), 409
-            # A named version is tested by its own bot; "all" asks each bot for its own versions.
-            owners = [loop.version_info(cfg, path)["bot"]] if path else [m for m, _, _ in loop_bots()]
-            targets = [m for m in owners if m in contexts and loop.retest_targets(cfg, version, include_changed=True, bot=None if path else m)]
-            if not targets:
+            if not loop.retest_targets(cfg, version, include_changed=True):
                 return jsonify(error="Keine getestete Version zum Neutesten"), 409
-            for mode in targets:
-                contexts[mode][1].set("loop_retest_requested", {"version": version, "at": utcnow()})
-            if secondary and "loop" in targets:
+            state.set("loop_retest_requested", {"version": version, "at": utcnow()})
+            if secondary:
                 # Trading 212 runs the daily versions on its own listings; refresh its signals too.
                 secondary.set("retest_requested", True)
-            store.event("control", {"action": "loop_retest", "strategy": ",".join(targets), "version": version})
+            store.event("control", {"action": "loop_retest", "strategy": "loop", "version": version})
             return jsonify(ok=True, message=f"{version or 'Alle getesteten Versionen'}: Stresstest startet. Das dauert ein paar Minuten.")
         else:
             return jsonify(error="Unknown action"), 400
         state.set("loop_strategies", active)
-        store.event("control", {"action": f"loop_{action}", "strategy": bot, "version": version})
+        store.event("control", {"action": f"loop_{action}", "strategy": "loop", "version": version})
         return jsonify(ok=True, message=message)
 
 

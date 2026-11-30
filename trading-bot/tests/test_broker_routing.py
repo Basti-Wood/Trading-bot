@@ -104,7 +104,7 @@ class ResumeAllTests(Fixture):
         response = client.post("/api/control", json={"action": "resume"}, headers=HEADERS)
         self.assertEqual(response.status_code, 200)
         self.assertIn("TWELVEDATA_API_KEY", response.get_json()["warning"])
-        for mode in ("daily", "daytrade", "loop", "loop_day"):
+        for mode in ("daily", "loop", "scalp"):
             self.assertTrue(StrategyStore(self.store, mode).get("entries_enabled"), mode)
         self.assertTrue(context(cfg)[1].get("entries_enabled"))
         state = client.get("/api/state").get_json()["trading212"]
@@ -134,12 +134,12 @@ class ResumeAllTests(Fixture):
 
 class EngineErrorMessageTests(PortfolioCase):
     def test_a_failing_bot_is_named_with_its_error_and_the_others_keep_running(self):
-        self.loop_day.cycle = Mock(side_effect=BrokerError("Alpaca HTTP 403 for GET /v2/stocks/bars"))
+        self.scalp.cycle = Mock(side_effect=BrokerError("Alpaca HTTP 403 for GET /v2/stocks/bars"))
         self.portfolio.cycle()
         message = self.store.get("portfolio_engine")["message"]
-        self.assertIn("Intraday-Loop: Alpaca HTTP 403 for GET /v2/stocks/bars", message)
+        self.assertIn("Scalper: Alpaca HTTP 403 for GET /v2/stocks/bars", message)
         self.assertIn("other bots keep running", message)
-        self.assertEqual(self.loop_day.store.get("engine")["status"], "error")
+        self.assertEqual(self.scalp.store.get("engine")["status"], "error")
         self.assertNotEqual((self.daily.store.get("engine") or {}).get("status"), "error")
 
 

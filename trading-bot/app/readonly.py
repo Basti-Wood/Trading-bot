@@ -116,6 +116,11 @@ def summary(config, store, contexts, now=None, secondary=None, money=None):
             # The loops evaluate their versions' stocks, which may differ from the scanner list.
             symbols = [s for record in loop.active_versions(state).values() for s in loop.version_symbols(cfg, state, record)]
         rows = []
+        if cfg.scalp:
+            symbols = []  # The scalper's own per-stock rows below; it makes no daily forecasts.
+            rows = [{"symbol": r["symbol"], "action": r.get("action"), "reason_text": clip(r.get("reason")),
+                     "probability_take_profit_first": r.get("probability"),
+                     "passed_morning_test": (r.get("model") or {}).get("tradable")} for r in state.get("scalp_rows", [])]
         for symbol in list(dict.fromkeys(symbols))[:MAX_SYMBOLS]:
             forecast = state.get(f"forecast:{symbol}")
             if not forecast and not cfg.loop:
@@ -154,7 +159,7 @@ def stock(config, store, contexts, symbol, secondary=None):
             view.update(models=models(prediction or forecast), horizon=(prediction or {}).get("horizon"),
                         forecast_accuracy=accuracy(cfg, state, symbol))
             research = state.get(f"research:{symbol}")
-            if research and not cfg.intraday:
+            if research:
                 view["news"] = {"vote": research.get("action"), "at": research.get("at"),
                                 "rationale_text": clip(((research.get("opinions") or [{}])[0]).get("rationale"), 600),
                                 "headlines_text": [clip(s.get("title"), 180) for s in (research.get("sources") or [])[:6]]}

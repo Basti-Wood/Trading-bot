@@ -33,17 +33,6 @@ class ForecastQualityTests(TempCase):
             with self.assertRaises(ValueError):
                 Config(model_max_age_hours=hours)
 
-    def test_intraday_expired_models_abstain_but_playbook_can_still_enter(self):
-        from app.engine import Engine
-        from test_system import book
-        cfg=replace(self.cfg,trading_mode='daytrade',model_max_age_hours=24)
-        engine=Engine(cfg,self.store)
-        f={'symbol':'SPY','model_version':'old','bar_at':'2026-10-15T13:40:00Z','models':[{'signal':'SELL'}]*3,
-           'playbook':book()}
-        self.store.set('model:SPY',{'version':'old','strategy_signature':strategy_signature(cfg),
-                                 'created_at':'2026-10-13T13:40:00Z','data_through':f['bar_at']})
-        self.assertEqual(engine.daytrade_decision(f,pd.Timestamp('2026-10-15T13:45:00Z'))[0],'BUY')
-
 
 class EvidenceTests(TempCase):
     def test_provenance_is_reproducible_and_contains_no_credentials(self):

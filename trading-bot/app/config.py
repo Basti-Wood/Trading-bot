@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 
-CHILD_MODES = ("loop", "loop_day")
+CHILD_MODES = ("loop", "scalp")
 
 
 def readonly_token_problem(config):
@@ -46,8 +46,19 @@ def flag(name, default=False):
 class Config:
     data_dir: Path = Path("data")
     symbols: tuple = ("SPY", "QQQ", "IWM")
+    # Scalper (app/scalper.py): very liquid stocks traded all day for a small profit target per share.
+    scalp_symbols: tuple = ("SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMD", "TSLA", "AMZN", "META", "GOOGL")
+    scalp_horizon: int = 10             # minutes until the time exit
+    scalp_min_profit: float = .05       # take-profit at least this many dollars per share
+    scalp_atr_mult: float = 1.          # ... or this many one-minute ATRs, whichever is larger
+    scalp_stop_ratio: float = 1.        # stop distance = take-profit distance × this
+    scalp_min_probability: float = .6   # model probability that the take-profit comes first
+    scalp_cost: float = .02             # assumed spread + slippage per share and round trip, in dollars
+    scalp_max_positions: int = 3
+    scalp_max_entries: int = 6          # per stock and day
+    # Paper account only: also trade stocks whose model lost money in the morning test (to watch it live).
+    scalp_trade_unvalidated: bool = False
     trading_mode: str = "daily"
-    daytrade_capital_share: float = .5
     queue_daily_orders: bool = True
     # Internal child-strategy settings; the public mode may run both together.
     coordinated: bool = False
@@ -57,21 +68,8 @@ class Config:
     scan_interval_minutes: int = 30
     scan_min_price: float = 5
     scan_min_dollar_volume: float = 1000000
-    daytrade_max_positions: int = 3
-    daytrade_max_entries: int = 3
-    daytrade_cooldown_minutes: int = 5
-    daytrade_hold_minutes: int = 15
-    daytrade_stop_loss: float = .01
-    daytrade_take_profit: float = .02
-    daytrade_close_minutes: int = 10
-    # Winners may outlive the base holding period while their votes stay bullish.
-    daytrade_run_minutes: int = 60
-    daytrade_trail_trigger: float = .006
-    daytrade_trail_gap: float = .004
-    # Of four voters (three models plus LLM news or the day-trading setup).
+    # Of four voters (three models plus the LLM news vote).
     min_votes: int = 3
-    # In a 20-session replay only the two published setups had a positive gross edge.
-    daytrade_strategies: tuple = ("orb", "noise_breakout")
     api_key: str = ""
     api_secret: str = ""
     paper: bool = True
@@ -175,12 +173,15 @@ class Config:
         if not self.symbols or len(self.symbols) > 50 or len(set(self.symbols)) != len(self.symbols):
             raise ValueError("Configure 1 to 50 unique US equity/ETF symbols")
         # "loop" is an internal child strategy of TRADING_MODE=both, never standalone modes.
-        if self.trading_mode not in {"daily", "daytrade", "both", *CHILD_MODES} or self.universe_mode not in {"watchlist", "market"}:
-            raise ValueError("TRADING_MODE must be daily/daytrade/both; UNIVERSE_MODE must be watchlist/market")
+        if self.trading_mode not in {"daily", "both", *CHILD_MODES} or self.universe_mode not in {"watchlist", "market"}:
+            raise ValueError("TRADING_MODE must be daily or both; UNIVERSE_MODE must be watchlist/market")
         if self.trading_mode in CHILD_MODES and not self.coordinated:
-            raise ValueError("The trading-loop strategies run only inside TRADING_MODE=both")
-        if self.trading_mode in {"daytrade", "both", *CHILD_MODES} and not self.paper:
-            raise ValueError("The daytrade and trading-loop strategies are currently paper-only")
+            raise ValueError("The trading-loop and scalper strategies run only inside TRADING_MODE=both")
+        if (not self.scalp_symbols or len(self.scalp_symbols) > 30
+                or any(not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", s) for s in self.scalp_symbols)):
+            raise ValueError("SCALP_SYMBOLS needs 1 to 30 US stock/ETF symbols")
+        if self.trading_mode in {"both", *CHILD_MODES} and not self.paper:
+            raise ValueError("The trading-loop and scalper strategies are currently paper-only")
         if any(not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", s) for s in self.symbols):
             raise ValueError("Only US equity/ETF symbols are supported")
         if self.feed not in ({"iex", "sip"} if self.broker_name == "alpaca" else {"trading212-yahoo", "trading212-twelvedata"}):
@@ -193,8 +194,6 @@ class Config:
             raise ValueError("DASHBOARD_PASSWORD is required for a non-loopback host")
         if not math.isfinite(self.capital) or self.capital != 0 and not 100 <= self.capital <= 10000000:
             raise ValueError("MAX_CAPITAL_USD must be 0 (no cap) or between 100 and 10000000")
-        if not set(self.daytrade_strategies) <= {"orb", "noise_breakout", "vwap_pullback", "vwap_reversion"}:
-            raise ValueError("DAYTRADE_STRATEGIES may contain orb, noise_breakout, vwap_pullback, vwap_reversion")
         bounds = {"capital_fraction": (.01, 1), "position_fraction": (.01, .20),
                   "gross_fraction": (.01, .80), "daily_loss": (.001, .10),
                   "stop_loss": (.005, .10), "take_profit": (.01, .30),
@@ -205,14 +204,12 @@ class Config:
                   "validation_bars": (20, 120), "scan_candidates": (1, 50),
                   "scan_interval_minutes": (15, 1440), "scan_min_price": (1, 10000),
                   "scan_min_dollar_volume": (100000, 10000000000),
-                  "daytrade_max_positions": (1, 10), "daytrade_max_entries": (1, 20),
-                  "daytrade_cooldown_minutes": (5, 120), "daytrade_hold_minutes": (5, 60),
-                  "daytrade_stop_loss": (.005, .05), "daytrade_take_profit": (.01, .10),
-                  "daytrade_close_minutes": (5, 60), "daytrade_capital_share": (.05, .95),
                   "strategy_fraction": (.05, 1), "min_votes": (2, 4),
-                  "daytrade_run_minutes": (5, 240), "daytrade_trail_trigger": (.001, .05),
-                  "daytrade_trail_gap": (.001, .05), "loop_timeout": (10, 1800),
+                  "loop_timeout": (10, 1800),
                   "loop_join_bars": (0, 20), "loop_join_max_gain": (0, .10),
+                  "scalp_horizon": (2, 60), "scalp_min_profit": (.01, 5), "scalp_atr_mult": (0, 10),
+                  "scalp_stop_ratio": (.25, 4), "scalp_min_probability": (.5, .95), "scalp_cost": (0, 1),
+                  "scalp_max_positions": (1, 20), "scalp_max_entries": (1, 50),
                   "risk_per_trade": (.001, .05), "portfolio_heat": (.01, .30), "regime_caution": (0, 1),
                   "regime_defensive": (0, 1), "cooldown_losses": (0, 20), "cooldown_hours": (1, 336)}
         for name, (lo, hi) in bounds.items():
@@ -228,10 +225,6 @@ class Config:
             raise ValueError("READONLY_API_DAILY_LIMIT must be between 1 and 5000")
         if self.position_fraction > self.gross_fraction:
             raise ValueError("Position limit cannot exceed gross exposure limit")
-        if self.daytrade_run_minutes < self.daytrade_hold_minutes:
-            raise ValueError("DAYTRADE_LET_WINNERS_RUN_MINUTES cannot be shorter than DAYTRADE_MAX_HOLD_MINUTES")
-        if self.daytrade_trail_gap > self.daytrade_trail_trigger:
-            raise ValueError("DAYTRADE_TRAIL_GAP cannot exceed DAYTRADE_TRAIL_TRIGGER; the trail would lock in a loss")
 
     def sizing_capital(self, equity):
         """The capital this bot may use at the current account equity."""
@@ -240,19 +233,13 @@ class Config:
 
     @property
     def loop(self):
-        """Trades tested trading-loop stock strategy files (daily or intraday candles)."""
-        return self.trading_mode in {"loop", "loop_day"}
+        """Trades tested trading-loop stock strategy files on daily candles."""
+        return self.trading_mode == "loop"
 
     @property
-    def loop_intraday(self):
-        """The intraday trading-loop: strategy files with ZEITRAHMEN below one day."""
-        return self.trading_mode == "loop_day"
-
-    @property
-    def same_day(self):
-        """Strategies that trade inside one session and are flat before the close."""
-        return self.trading_mode in {"daytrade", "loop_day"}
-
+    def scalp(self):
+        """The scalper: many short trades a day on a fixed list of liquid stocks, flat before the close."""
+        return self.trading_mode == "scalp"
 
     @property
     def configured(self):
@@ -270,45 +257,31 @@ class Config:
         return (2 * self.cost_bps + self.edge_bps) / 10000
 
     @property
-    def intraday(self):
-        return self.trading_mode == "daytrade"
-
-    @property
-    def effective_stop(self):
-        return self.daytrade_stop_loss if self.intraday else self.stop_loss
-
-    @property
-    def effective_take_profit(self):
-        return self.daytrade_take_profit if self.intraday else self.take_profit
-
-    @property
     def poll_seconds(self):
         return 60 if self.trading_mode == "daily" else 15
 
     @classmethod
     def from_env(cls):
         return cls(
-            data_dir=Path(os.getenv("DATA_DIR", "data-daytrade" if os.getenv("TRADING_MODE") == "daytrade" else "data")),
+            data_dir=Path(os.getenv("DATA_DIR", "data")),
             symbols=tuple(s.strip().upper() for s in os.getenv("SYMBOLS", "SPY,QQQ,IWM").split(",") if s.strip()),
+            scalp_symbols=tuple(s.strip().upper() for s in env_value("SCALP_SYMBOLS", "SPY,QQQ,AAPL,MSFT,NVDA,AMD,TSLA,AMZN,META,GOOGL").split(",") if s.strip()),
+            scalp_horizon=int(env_value("SCALP_HOLD_MINUTES", "10")),
+            scalp_min_profit=float(env_value("SCALP_MIN_PROFIT_USD", ".05")),
+            scalp_atr_mult=float(env_value("SCALP_ATR_MULTIPLE", "1")),
+            scalp_stop_ratio=float(env_value("SCALP_STOP_RATIO", "1")),
+            scalp_min_probability=float(env_value("SCALP_MIN_PROBABILITY", ".6")),
+            scalp_cost=float(env_value("SCALP_COST_USD", ".02")),
+            scalp_max_positions=int(env_value("SCALP_MAX_POSITIONS", "3")),
+            scalp_max_entries=int(env_value("SCALP_MAX_ENTRIES_PER_STOCK", "6")),
+            scalp_trade_unvalidated=flag("SCALP_PAPER_TRADE_UNVALIDATED"),
             trading_mode=os.getenv("TRADING_MODE", "daily"), universe_mode=os.getenv("UNIVERSE_MODE", "market"),
-            daytrade_capital_share=float(os.getenv("DAYTRADE_CAPITAL_SHARE", ".5")),
             queue_daily_orders=flag("QUEUE_DAILY_ORDERS", True),
             scan_candidates=int(os.getenv("SCAN_CANDIDATES", "20")),
             scan_interval_minutes=int(os.getenv("SCAN_INTERVAL_MINUTES", "30")),
             scan_min_price=float(os.getenv("SCAN_MIN_PRICE", "5")),
             scan_min_dollar_volume=float(os.getenv("SCAN_MIN_DOLLAR_VOLUME", "1000000")),
-            daytrade_max_positions=int(os.getenv("DAYTRADE_MAX_POSITIONS", "3")),
-            daytrade_max_entries=int(os.getenv("DAYTRADE_MAX_ENTRIES_PER_SYMBOL", "3")),
-            daytrade_cooldown_minutes=int(os.getenv("DAYTRADE_COOLDOWN_MINUTES", "5")),
-            daytrade_hold_minutes=int(os.getenv("DAYTRADE_MAX_HOLD_MINUTES", "15")),
-            daytrade_stop_loss=float(os.getenv("DAYTRADE_STOP_LOSS", ".01")),
-            daytrade_take_profit=float(os.getenv("DAYTRADE_TAKE_PROFIT", ".02")),
-            daytrade_close_minutes=int(os.getenv("DAYTRADE_FLATTEN_MINUTES", "10")),
-            daytrade_run_minutes=int(os.getenv("DAYTRADE_LET_WINNERS_RUN_MINUTES", "60")),
-            daytrade_trail_trigger=float(os.getenv("DAYTRADE_TRAIL_TRIGGER", ".006")),
-            daytrade_trail_gap=float(os.getenv("DAYTRADE_TRAIL_GAP", ".004")),
             min_votes=int(os.getenv("MIN_AGREEING_VOTES", "3")),
-            daytrade_strategies=tuple(s.strip() for s in os.getenv("DAYTRADE_STRATEGIES", "orb,noise_breakout").split(",") if s.strip()),
             api_key=os.getenv("ALPACA_API_KEY", "").strip(), api_secret=os.getenv("ALPACA_SECRET_KEY", "").strip(),
             paper=flag("ALPACA_PAPER", True), allow_live=flag("ALLOW_LIVE_TRADING"),
             password=os.getenv("DASHBOARD_PASSWORD", ""), host=os.getenv("HOST", "127.0.0.1"),

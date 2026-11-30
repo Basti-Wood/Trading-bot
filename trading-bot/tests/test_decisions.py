@@ -6,7 +6,7 @@ from app.models import strategy_signature
 from app.portfolio import PortfolioEngine
 from app.store import utcnow
 from app.web import create_app
-from test_system import TempCase, book, models
+from test_system import TempCase, models
 
 
 class DecisionFixture(TempCase):
@@ -31,11 +31,10 @@ class DecisionFixture(TempCase):
         self.engine.scan_tick = Mock()
         self.engine.forecast_tick = Mock()
         self.engine.research_tick = Mock()
-        self.engine.playbook_tick = Mock()
         self.store.set('entries_enabled', True)
 
     def prediction(self, action, symbol='SPY', news=None, stale=False, votes=None):
-        at = '2026-10-15T13:40:00Z' if self.cfg.intraday else '2026-10-14T04:00:00Z'
+        at = '2026-10-14T04:00:00Z'
         if stale:
             at = '2026-09-01T13:40:00Z'
         self.store.set(f'model:{symbol}', {'version': 'v1', 'data_through': at,
@@ -43,14 +42,11 @@ class DecisionFixture(TempCase):
         self.store.set(f'prediction:{symbol}', {'symbol': symbol, 'model_version': 'v1', 'bar_at': at,
             'eligible': True, 'expected_return': {'BUY': .01, 'SELL': -.01, 'HOLD': 0}[action],
             'forecast_signal': action, 'trading_mode': self.mode, 'models': models(*(votes or [action]))})
-        if self.cfg.intraday:
-            self.store.set(f'playbook:{symbol}', book(action == 'BUY'))
         self.store.set(f'research:{symbol}', {'status': 'ready', 'at': utcnow(), 'bar_at': at,
             'action': news or action, 'trading_mode': self.mode})
 
     def position(self, pnl='-.005', owned=True):
         self.store.set('owned:SPY', owned)
-        self.store.set('daytrade_position:SPY', {'entry_id': 'original-entry', 'started_at': '2026-10-15T13:44:00Z'})
         self.broker.positions.return_value = [{'symbol': 'SPY', 'qty': '4', 'market_value': '398',
             'avg_entry_price': '100', 'unrealized_plpc': pnl, 'unrealized_pl': '-2'}]
 
@@ -128,7 +124,7 @@ class PositionDecisionTests(DecisionFixture):
         self.assertEqual(self.broker.submit.call_args.args[0]['side'], 'sell')
 
     def test_stop_overrides_neutral_outlook_and_stale_forecast(self):
-        self.position(pnl=str(-self.cfg.effective_stop))
+        self.position(pnl=str(-self.cfg.stop_loss))
         self.prediction('HOLD', stale=True)
         forecast = self.decision()
         self.assertEqual(forecast['action'], 'SELL')
@@ -191,38 +187,16 @@ class PositionDecisionTests(DecisionFixture):
         self.assertIsNone(row['position'])
 
 
-class IntradayPositionDecisionTests(PositionDecisionTests):
-    mode = 'daytrade'
-
-    def test_timed_exit_is_sell_with_neutral_forecast(self):
-        self.position()
-        self.prediction('HOLD')
-        self.store.set('daytrade_position:SPY', {'entry_id': 'original-entry', 'started_at': '2026-10-15T13:20:00Z'})
-        forecast = self.decision()
-        self.assertEqual(forecast['action'], 'SELL')
-        self.assertIn('holding period', forecast['reason'])
-        self.broker.submit.assert_called_once()
-
-    def test_preclose_exit_is_sell_with_stale_bullish_forecast(self):
-        self.position()
-        self.prediction('BUY')
-        self.broker.clock.return_value['timestamp'] = '2026-10-15T19:51:00Z'
-        forecast = self.decision()
-        self.assertEqual(forecast['action'], 'SELL')
-        self.assertIn('before market close', forecast['reason'])
-        self.broker.submit.assert_called_once()
-
-
 class ParallelPositionDisplayTests(TempCase):
     def test_same_holding_belongs_only_to_owning_strategy(self):
         cfg = replace(self.cfg, trading_mode='both')
         portfolio = PortfolioEngine(cfg, self.store)
-        daily, daytrade, _, _ = portfolio.engines
+        daily = portfolio.engines[0]
         daily.store.set('owned:SPY', True)
         self.store.set('account', {'positions': [{'symbol': 'SPY', 'qty': '4', 'avg_entry_price': '100'}]})
         client = create_app(cfg, self.store).test_client()
         daily_position = client.get('/api/state?strategy=daily').get_json()['symbols'][0]['position']
-        intraday_position = client.get('/api/state?strategy=daytrade').get_json()['symbols'][0]['position']
+        scalp_position = client.get('/api/state?strategy=scalp').get_json()['symbols'][0]['position']
         self.assertTrue(daily_position['owned'])
-        self.assertFalse(intraday_position['owned'])
-        self.assertEqual(intraday_position['strategy'], 'daily')
+        self.assertFalse(scalp_position['owned'])
+        self.assertEqual(scalp_position['strategy'], 'daily')
