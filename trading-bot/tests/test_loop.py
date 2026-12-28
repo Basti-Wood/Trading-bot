@@ -15,7 +15,6 @@ import unittest
 
 from app import loop
 from app.allocation import BOTS, allocation, bot_capital, bot_share, validate
-from app.broker import BrokerError
 from app.config import Config
 from app.portfolio import PortfolioEngine
 from app.web import create_app
@@ -305,7 +304,7 @@ class LoopEngineTests(PortfolioCase):
         self.store.set("allocation", {"capital_fraction": 1, "capital_cap": 0, "weights": {"trend": 0, "daily": 50, "loop": 0}})
         self.portfolio.cycle()
         self.broker.submit.assert_not_called()
-        self.assertIn("weight is 0", self.loop.store.get("forecast:AAA")["reason"])
+        self.assertIn("0 % Gewicht", self.loop.store.get("forecast:AAA")["reason"])
 
     def test_incomplete_risiko_blocks_new_entries(self):
         self.activate()
@@ -424,10 +423,11 @@ class LoopEngineTests(PortfolioCase):
         state = client.get("/api/state").get_json()["loop"]
         self.assertEqual((state["retest"]["trigger"], state["retest"]["done"]), ("manuell", {"trend_v1": "GRÜN"}))
 
-    def test_loop_never_trains_or_requests_news(self):
-        self.loop.store.set("loop_strategies", {"AAA": {"version": "x_v1", "symbol": "AAA", "sha256": "0"}})
-        self.loop.training_tick()
-        self.assertIsNone(self.loop.trainer)
+    def test_loop_never_requests_news(self):
+        del self.loop.research_tick  # the real one again
+        self.loop.research_tick([{"symbol": "AAA", "bar_at": "2026-10-14T04:00:00Z"}])
+        self.assertIsNone(self.loop.research_thread)
+        self.assertIn("not used by the trading-loop", self.loop.store.get("research_status")["status"])
 
 
 class DashboardApiTests(PortfolioCase):

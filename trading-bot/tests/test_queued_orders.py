@@ -1,65 +1,12 @@
-﻿from dataclasses import replace
+"""Purchases sent after the close for the next regular session."""
+from dataclasses import replace
 from datetime import datetime, timezone
-import json
-import unittest
-from unittest.mock import Mock, patch
-
-import numpy as np
+from unittest.mock import Mock
 
 from app.broker import Alpaca
-from app.config import Config
-from app.feedback import capture_forecast
-from app.models import MODEL_NAMES, predict, strategy_signature
-from app.research import Research, combine
-from app.store import utcnow
 from app.web import create_app
 from test_decisions import DecisionFixture
-from test_feedback import session_bars, snapshot
-from test_system import TempCase, bars, models
-
-
-class VotingTests(unittest.TestCase):
-    def test_two_votes_survive_neutral_or_opposing_third_model_in_real_prediction(self):
-        cfg = Config()
-        for values, expected in [([.0031, .0032, 0], 'BUY'), ([-.0031, -.0032, 0], 'SELL'),
-                                 ([.01, .02, -.50], 'BUY'), ([0, 0, 0], 'HOLD'), ([.01, 0, 0], 'HOLD')]:
-            with self.subTest(values=values):
-                models = {name: Mock(predict=lambda row, v=value: np.full(len(row), v))
-                          for name, value in zip(MODEL_NAMES, values)}
-                meta = {'symbol': 'SPY', 'version': 'v1', 'eligible': True,
-                        'reports': {name: {'holdout': {}} for name in MODEL_NAMES}}
-                with patch('app.models.load_bundle', return_value={'models': models}):
-                    result = predict(cfg, meta, bars())
-                self.assertEqual(result['forecast_signal'], expected)
-                self.assertEqual(result['expected_return'], float(np.median(values)))
-
-    def test_llm_is_the_fourth_vote(self):
-        for vote in ('BUY', 'SELL'):
-            opposite = 'SELL' if vote == 'BUY' else 'BUY'
-            three = {'forecast_signal': vote, 'bar_at': 'bar', 'eligible': True, 'models': models(vote)}
-            two = {**three, 'models': models(vote, vote, 'HOLD')}
-            news = {'status': 'ready', 'at': utcnow(), 'bar_at': 'bar'}
-            for action in ('HOLD', vote, opposite):
-                self.assertEqual(combine(three, {**news, 'action': action})[0], vote)
-            self.assertEqual(combine(three, None)[0], vote)
-            self.assertEqual(combine(two, {**news, 'action': vote})[0], vote)
-            for action in ('HOLD', opposite):
-                self.assertEqual(combine(two, {**news, 'action': action})[0], 'HOLD')
-            self.assertEqual(combine(two, {**news, 'action': vote, 'at': 'invalid'})[0], 'HOLD')
-
-    def test_news_cannot_create_entry_without_two_price_votes_or_validation(self):
-        news = {'status': 'ready', 'at': utcnow(), 'bar_at': 'bar', 'action': 'BUY'}
-        self.assertEqual(combine({'forecast_signal': 'HOLD', 'bar_at': 'bar', 'eligible': True,
-                                  'models': models('BUY', 'HOLD', 'HOLD')}, news)[0], 'HOLD')
-        self.assertEqual(combine({'forecast_signal': 'BUY', 'bar_at': 'bar', 'eligible': False, 'models': models('BUY')}, news)[0], 'HOLD')
-
-    def test_weak_or_uncited_bullish_news_cannot_be_the_third_vote(self):
-        forecast = {'forecast_signal': 'BUY', 'bar_at': 'bar', 'eligible': True, 'models': models('BUY', 'BUY', 'HOLD')}
-        for confidence, sources in ((.4, [1]), (.9, [])):
-            opinion = Research.validate(json.dumps({'action': 'BUY', 'confidence': confidence,
-                'source_ids': sources, 'rationale': 'Uncertain direction'}), [{'id': 1}])
-            news = {'status': 'ready', 'at': utcnow(), 'bar_at': 'bar', 'action': opinion['action'], 'opinions': [opinion]}
-            self.assertEqual(combine(forecast, news)[0], 'HOLD')
+from test_system import TempCase
 
 
 class QueuedOrderTests(DecisionFixture):
@@ -67,13 +14,14 @@ class QueuedOrderTests(DecisionFixture):
         super().setUp()
         self.broker.clock.return_value.update(timestamp='2026-10-15T21:00:00Z',
             next_open='2026-10-16T13:30:00Z', is_open=False)
-        self.prediction('BUY', news='HOLD')
-        self.forecast = {**self.store.get('prediction:SPY'), 'bar_at': '2026-10-15T04:00:00Z',
-                         'target_session': '2026-10-16', 'last_close': 100.}
+        self.prediction('BUY')
+        self.forecast = {**self.store.get('prediction:SPY'), 'bar_at': '2026-10-15T04:00:00Z', 'target_session': '2026-10-16'}
         self.store.set('prediction:SPY', self.forecast)
-        self.store.set('model:SPY', {'version': 'v1', 'data_through': self.forecast['bar_at'],
-                                   'strategy_signature': strategy_signature(self.cfg)})
-        self.store.set('research:SPY', {'status': 'ready', 'action': 'HOLD', 'at': utcnow(), 'bar_at': self.forecast['bar_at']})
+        self.news('HOLD')
+
+    def news(self, action):
+        self.store.set('research:SPY', {'status': 'ready', 'action': action, 'at': '2026-10-15T20:30:00+00:00',
+                                        'bar_at': self.forecast['bar_at']})
 
     def pending(self):
         self.decision()
@@ -83,16 +31,15 @@ class QueuedOrderTests(DecisionFixture):
             'client_order_id': record['client_id'], 'submitted_at': '2026-10-15T21:00:00Z'}]
         return record
 
-    def test_closed_market_submits_daily_limit_bracket_for_target_session(self):
+    def test_closed_market_submits_a_limit_order_with_stop_for_the_target_session(self):
         forecast = self.decision()
-        self.assertIn('queued for regular session 2026-10-16', forecast['reason'])
+        self.assertIn('wartet auf die Börsenöffnung am 2026-10-16', forecast['reason'])
         payload = self.broker.submit.call_args.args[0]
         self.assertEqual((payload['side'], payload['type'], payload['order_class'], payload['time_in_force']),
-                         ('buy', 'limit', 'bracket', 'gtc'))  # The stop outlives the first evening.
+                         ('buy', 'limit', 'oto', 'gtc'))  # The stop outlives the first evening.
         self.assertFalse(payload['extended_hours'])
         self.assertEqual(payload['limit_price'], '100.20')
-        self.assertIn('stop_loss', payload)
-        self.assertIn('take_profit', payload)
+        self.assertEqual(payload['stop_loss'], {'stop_price': '85.00'})
         record = self.store.orders()[0]
         self.assertEqual(record['session'], '2026-10-16')
         self.assertTrue(record['queued_for_open'])
@@ -118,7 +65,7 @@ class QueuedOrderTests(DecisionFixture):
 
     def test_old_session_forecast_cannot_queue_for_new_session(self):
         self.store.set('prediction:SPY', {**self.forecast, 'target_session': '2026-10-15'})
-        self.assertIn('targeting the next market session', self.decision()['reason'])
+        self.assertIn('nicht für die aktuelle Handelssitzung', self.decision()['reason'])
         self.broker.submit.assert_not_called()
 
     def test_missing_broker_next_open_cannot_queue(self):
@@ -127,23 +74,20 @@ class QueuedOrderTests(DecisionFixture):
         self.broker.submit.assert_not_called()
 
     def test_neutral_forecasts_do_not_queue_a_buy(self):
-        self.store.set('prediction:SPY', {**self.forecast, 'forecast_signal': 'HOLD', 'models': models('HOLD')})
+        self.store.set('prediction:SPY', {**self.forecast, 'forecast_signal': 'HOLD'})
         self.assertEqual(self.decision()['action'], 'WAIT')
         self.broker.submit.assert_not_called()
 
-    def test_bearish_news_cancels_queued_entry_that_needed_its_vote(self):
-        self.forecast['models'] = models('BUY', 'BUY', 'HOLD')
-        self.store.set('prediction:SPY', self.forecast)
-        self.store.set('research:SPY', {'status': 'ready', 'action': 'BUY', 'at': utcnow(), 'bar_at': self.forecast['bar_at']})
+    def test_bearish_news_cancels_a_queued_entry(self):
         self.pending()
-        self.store.set('research:SPY', {'status': 'ready', 'action': 'SELL', 'at': utcnow(), 'bar_at': self.forecast['bar_at']})
+        self.news('SELL')
         self.assertEqual(self.decision()['action'], 'WAIT')
         self.broker.cancel.assert_called_once_with('accepted')
         self.broker.submit.assert_called_once()
 
     def test_neutralized_prediction_cancels_queue(self):
         self.pending()
-        self.store.set('prediction:SPY', {**self.forecast, 'forecast_signal': 'HOLD', 'models': models('HOLD')})
+        self.store.set('prediction:SPY', {**self.forecast, 'forecast_signal': 'HOLD'})
         self.decision()
         self.broker.cancel.assert_called_once_with('accepted')
 
@@ -161,7 +105,6 @@ class QueuedOrderTests(DecisionFixture):
 
     def test_queued_buy_reserves_capacity_across_candidates(self):
         self.pending()
-        self.prediction('BUY', symbol='QQQ', news='HOLD')
         self.store.set('prediction:QQQ', {**self.forecast, 'symbol': 'QQQ'})
         self.decision()
         self.broker.submit.assert_called_once()
@@ -169,8 +112,8 @@ class QueuedOrderTests(DecisionFixture):
     def test_queue_rejects_invalid_prices_and_disabled_setting(self):
         for price in (None, 0, float('nan')):
             result = self.engine.executor.execute('SPY', 'BUY', '2026-10-16', self.broker.account(), [], [],
-                                                  queued_for_open=True, reference_price=price)
-            self.assertIn('Invalid reference price', result)
+                                                  queued_for_open=True, reference_price=price, stop_fraction=.15)
+            self.assertIn('Kein gültiger Kurs', result)
         self.engine.config = replace(self.cfg, queue_daily_orders=False)
         self.decision()
         self.broker.submit.assert_not_called()
@@ -205,12 +148,3 @@ class CompletedSessionTests(TempCase):
         self.assertEqual(after.index[-1].day, 27)
         self.assertEqual(after.attrs['target_session'], '2026-11-30')
         broker.calendar.assert_called_once()
-
-    def test_after_close_forecast_can_be_recorded_but_incomplete_bar_cannot(self):
-        b = session_bars()
-        record = snapshot(b, 100)
-        date = b.index[100].tz_convert('America/New_York').date().isoformat()
-        record.update(at=f'{date}T17:00:00-04:00', input_complete_at=f'{date}T16:16:00-04:00')
-        self.assertTrue(capture_forecast(self.cfg, self.store, record))
-        with self.assertRaises(ValueError):
-            capture_forecast(self.cfg, self.store, {**record, 'at': f'{date}T15:00:00-04:00'})

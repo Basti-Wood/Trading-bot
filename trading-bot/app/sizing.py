@@ -86,16 +86,19 @@ def edge(test):
 
 
 def budget(*, capital, share, stop, gross_all, gross_bot, open_risk_bot, cash, settings,
-           test=None, ceiling=1.):
+           test=None, size=1., ceiling=1.):
     """Cash this buy may spend and which limit decided it.
 
     capital: all bots together; share: this bot's fraction of it; stop: stop distance as a fraction of
-    the price (None = no stop known); ceiling: market-posture share of `gross_fraction` (0..1).
+    the price (None = no stop known); size: share of the normal position that the signal deserves (a forecast
+    that usually misses by more than the allowed margin); ceiling: market-posture share of `gross_fraction` (0..1).
     Returns {"amount", "binding", "limits": {label: amount}, "note"}.
     """
     bot = max(0., capital) * max(0., share)
     factor, kelly, note = edge(test) if settings.get("quality_scaling", True) else (1., None, "")
     limits = {"Einsatz pro Aktie": bot * min(MAX_POSITION, settings["position_fraction"] * factor)}
+    if size < 1:
+        limits["Fehlergrenze der Prognose"] = limits["Einsatz pro Aktie"] * max(0., size)
     if stop and stop > 0:
         limits["Risiko pro Trade"] = bot * settings["risk_per_trade"] / stop
         limits["Offenes Risiko (Portfolio-Hitze)"] = (bot * settings["heat"] - open_risk_bot) / stop

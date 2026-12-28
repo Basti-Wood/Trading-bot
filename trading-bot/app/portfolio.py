@@ -22,7 +22,7 @@ def strategy_contexts(config, store):
         # strategy_fraction is the startup weight; sizing reads the live dashboard weights.
         cfg = replace(config, trading_mode=mode, coordinated=True)
         if mode == "loop":
-            # Per-symbol tests must see the stress test's window, not the prediction bot's training history.
+            # Per-symbol tests must see the stress test's window, not the other bots' history.
             cfg = replace(cfg, history_days=loop.HISTORY_DAYS)
         contexts.append((replace(cfg, strategy_fraction=max(.05, bot_share(cfg, store, mode))), StrategyStore(store, mode)))
     return contexts
@@ -48,60 +48,22 @@ class PortfolioEngine:
         for engine in self.engines:
             engine.research_lock = self.research_lock
         self.stop = threading.Event()
-        self.thread = self.monitor = None
-        self.turn = self.training_turn = 0
-        self.training_peers = []
+        self.thread = None
+        self.turn = 0
         store.set("parallel_enabled", True)
 
     def start(self):
-        self.monitor = threading.Thread(target=self.monitor_training, name="portfolio-training", daemon=True)
         self.thread = threading.Thread(target=self.run, name="portfolio-engine", daemon=True)
-        self.monitor.start()
         self.thread.start()
 
     def shutdown(self):
         self.stop.set()
         for engine in self.engines:
             engine.stop.set()
-        if self.monitor:
-            self.monitor.join(timeout=3)
         if self.thread:
             self.thread.join(timeout=3)
         for engine in self.engines:
             engine.shutdown()
-
-    def training_tick(self):
-        # Watchdog every existing worker, then admit at most one training process.
-        workers = [*self.engines, *self.training_peers]
-        failed = set()
-        for engine in workers:
-            try:
-                engine.training_tick(allow_start=False)
-            except Exception as exc:
-                failed.add(engine)
-                engine.store.set("training", {"status": "failed", "message": str(exc)[:200], "at": utcnow()})
-        if any(e.trainer is not None for e in workers):
-            return
-        sequence = workers[self.training_turn:] + workers[:self.training_turn]
-        for engine in sequence:
-            if engine in failed:
-                continue
-            try:
-                engine.training_tick()
-            except Exception as exc:
-                engine.store.set("training", {"status": "failed", "message": str(exc)[:200], "at": utcnow()})
-                continue
-            if engine.trainer is not None:
-                self.training_turn = (workers.index(engine) + 1) % len(workers)
-                break
-
-    def monitor_training(self):
-        while not self.stop.is_set():
-            try:
-                self.training_tick()
-            except Exception as exc:
-                self.store.event("error", {"message": str(exc)[:240], "component": "portfolio training"})
-            self.stop.wait(2)
 
     def cycle(self):
         if not self.config.configured:

@@ -24,9 +24,11 @@ Everything is a percentage of the **bot's share** of the money: account value ×
 | Risiko pro Trade | 1 % (`RISK_PER_TRADE`) | If the stop-loss is hit, the loss is at most this share: amount ≤ share × 1 % ÷ stop distance |
 | Offenes Risiko | 6 % (`PORTFOLIO_HEAT`) | All of the bot's open positions together risk at most this much down to their stops |
 
-With a 5 % stop, 1 % risk allows 20 % in one stock, so the 10 % cap decides. A strategy with a 15 % stop is cut to 6.7 %. For example, a $100,000 account with the Trading-Loop at 50 % gives the loop $50,000. One stock gets at most $5,000, and $15,000 may be invested at once.
+With a 5 % stop, 1 % risk allows 20 % in one stock, so the 10 % cap decides. The Prediction-Bot's 15 % stop cuts it to 6.7 %. For example, a $100,000 account with the Trading-Loop at 50 % gives the loop $50,000. One stock gets at most $5,000, and $15,000 may be invested at once.
 
-**Trading-Loop only (switchable):** the cap per stock is multiplied by 0.5 + quality ÷ 100, kept between 0.5× and 1.25×. Half Kelly from the test's win rate and average win/loss is the share of the budget to *risk*. Divided by the stop distance, it is an upper limit for the position. A strategy whose tested trades lose on average has a negative half Kelly, so it does not buy that stock, even when its overall test is green. In a simulation on 20 European listings with grid_v1, this held back 4 green stocks whose average trade was negative and turned into a loss with doubled costs. Without test statistics (old reports, prediction and day-trading bots) the factor is 1.
+**Prediction-Bot only ("Fehlergrenze der Prognose"):** when a stock's forecasts usually miss by more than `PREDICTION_ERROR_MARGIN` (3 %), its cap shrinks in the same proportion. A usual miss of 6 % halves the 10 % cap to 5 %. Because 6.7 % is the limit anyway, this rule only bites above a usual miss of about 4.5 %.
+
+**Trading-Loop only (switchable):** the cap per stock is multiplied by 0.5 + quality ÷ 100, kept between 0.5× and 1.25×. Half Kelly from the test's win rate and average win/loss is the share of the budget to *risk*. Divided by the stop distance, it is an upper limit for the position. A strategy whose tested trades lose on average has a negative half Kelly, so it does not buy that stock, even when its overall test is green. In a simulation on 20 European listings with grid_v1, this held back 4 green stocks whose average trade was negative and turned into a loss with doubled costs. Without test statistics (old reports, the other bots) the factor is 1.
 
 The decision for each stock is stored as `sizing:<symbol>`: amount, binding limit and all limits. The dashboard and the Trading 212 table show which limit decided.
 

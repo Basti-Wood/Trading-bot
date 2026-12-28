@@ -59,7 +59,7 @@ class DashboardRoutingTests(Fixture):
         self.secondary.set("loop_strategies", {"trend_v2": {"version": "trend_v2", "symbol": "LISTE", "sha256": sha}})
         self.secondary.set("loop_results:trend_v2", results)
         self.secondary.set("stocks", [{"broker": "trading212", "symbol": TICKER, "version": "trend_v2", "signal": "BUY",
-                                       "action": "WAIT", "reason": "Trading 212 entries are paused", "test": results["symbols"][TICKER]["test"]}])
+                                       "action": "WAIT", "reason": "Einstiege sind pausiert", "test": results["symbols"][TICKER]["test"]}])
         self.client = create_app(self.cfg, self.store).test_client()
 
     def test_trading212_rows_are_tagged_and_their_chart_comes_from_the_trading212_journal(self):
@@ -170,7 +170,7 @@ class MergeGuardTests(unittest.TestCase):
         used = {u for u in used if not u.endswith("-")}
         missing = sorted(u for u in used if f'id="{u}"' not in page)
         self.assertEqual(missing, [])
-        for function in ("candleSvg", "renderForecast", "renderLoopChart", "renderReadonly", "renderMoney", "renderTrading212"):
+        for function in ("candleSvg", "renderPrediction", "renderTrend", "renderLoopChart", "renderReadonly", "renderMoney", "renderTrading212"):
             self.assertIn(f"function {function}(", script)
 
     def test_env_settings_reach_the_config(self):
@@ -320,16 +320,6 @@ class SessionWindowTests(unittest.TestCase):
         self.assertTrue(entry_window(session, at("15:00")))
         self.assertFalse(entry_window(session, at("15:10")))
         self.assertFalse(entry_window({**session, "open": False}, at("12:00")))
-
-
-class NewsVoteTests(unittest.TestCase):
-    def test_books_without_news_count_only_the_three_models(self):
-        from app.research import ballots, combine
-        forecast = {"eligible": True, "models": [{"name": n, "signal": v} for n, v in (("a", "BUY"), ("b", "BUY"), ("c", "HOLD"))]}
-        self.assertIn("LLM news", ballots(forecast))  # Alpaca's daily book keeps its news vote.
-        self.assertEqual(set(ballots({**forecast, "news": False})), {"a", "b", "c"})
-        self.assertEqual(combine({**forecast, "news": False}, None, min_votes=2)[0], "BUY")
-        self.assertEqual(combine({**forecast, "news": False}, None, min_votes=3)[0], "HOLD")
 
 
 class DiagnosisTests(Fixture):

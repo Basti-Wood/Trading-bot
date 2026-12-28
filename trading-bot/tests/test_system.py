@@ -5,16 +5,15 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 import numpy as np
 import pandas as pd
 
 from app.config import Config
-from app.store import Store, utcnow
+from app.store import Store
 from app.broker import Alpaca, BrokerError
-from app.features import dataset, features, FEATURES
-from app.models import train_symbol, predict, evaluate, load_bundle
-from app.research import Research, combine
+from app.forecast import MODEL
+from app.research import Research, news_vote
 from app.execution import Executor
 from app.engine import Engine
 from app.web import create_app
@@ -28,10 +27,15 @@ def bars(count=430):
                          "close": close, "volume": 100000 + np.arange(count) * 10}, index=idx)
 
 
-def models(*signals):
-    """Per-model ballots; one signal is repeated for all three prediction models."""
-    signals = signals * 3 if len(signals) == 1 else signals
-    return [{"id": f"m{i}", "name": f"Model {i}", "signal": s} for i, s in enumerate(signals)]
+def outlook(signal="BUY", symbol="SPY", bar_at="2026-10-14T04:00:00Z", **changes):
+    """A stored forecast as app/forecast.py makes it."""
+    edge = {"BUY": .01, "SELL": -.01, "HOLD": .001}[signal]
+    return {"symbol": symbol, "at": bar_at, "bar_at": bar_at, "model_version": MODEL["version"], "last_close": 100.,
+            "price": 100 * (1.002 + edge), "expected_return": .002 + edge, "usual_return": .002, "edge": edge,
+            "miss": .025, "margin": .03, "within": .66, "size": 1., "score": None, "drivers": [],
+            "forecast_signal": signal, "min_edge": .003, "horizon": "next 5 trading days",
+            "target_session": "2026-10-15", "market_timezone": "America/New_York", "source_signature": None,
+            "trading_mode": "daily", **changes}
 
 
 class TempCase(unittest.TestCase):
@@ -47,81 +51,24 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError): Config(paper=False)
 
     def test_resource_limits_and_nan_rejected(self):
-        for options in ({"training_memory_mb": 9000}, {"capital": float("nan")}, {"max_bars": 100000}, {"symbols": ("SPY", "SPY")}):
+        for options in ({"prediction_stop_loss": .9}, {"prediction_error_margin": 0}, {"prediction_min_edge": -.01},
+                        {"capital": float("nan")}, {"max_bars": 100000}, {"symbols": ("SPY", "SPY")}):
             with self.assertRaises(ValueError): Config(**options)
 
     def test_network_host_requires_password(self):
         with self.assertRaises(ValueError): Config(host="0.0.0.0")
 
 
-class ModelTests(TempCase):
-    def test_future_prices_cannot_change_past_features(self):
-        original = bars()
-        changed = original.copy()
-        changed.iloc[300:, :4] *= 4
-        pd.testing.assert_frame_equal(features(original).loc[:original.index[299]], features(changed).loc[:original.index[299]])
-
-    def test_targets_start_after_signal_and_drop_unknown_labels(self):
-        b = bars()
-        frame = dataset(b)
-        i = 100
-        self.assertAlmostEqual(frame.loc[b.index[i], "target"], b.open.iloc[i+2] / b.open.iloc[i+1] - 1)
-        self.assertNotIn(b.index[-1], frame.index)
-        self.assertNotIn(b.index[-2], frame.index)
-        self.assertEqual(frame.loc[b.index[i], "label_end"], b.index[i+2])
-
-    def test_real_training_checkpoint_and_inference(self):
-        b = bars()
-        train_symbol(self.cfg, self.store, "SPY", b)
-        meta = self.store.get("model:SPY")
-        self.assertLess(meta["trained_through"], meta["metrics"]["start"])
-        result = predict(self.cfg, meta, b)
-        self.assertEqual(len(result["models"]), 3)
-        self.assertEqual(result["bar_at"], b.index[-1].isoformat())
-        self.assertTrue(np.isfinite(result["expected_return"]))
-        bundle = load_bundle(self.cfg, meta)
-        frame = dataset(b)
-        cutoff = frame.index[len(frame) - self.cfg.validation_bars]
-        training = frame[frame.label_end < cutoff]
-        np.testing.assert_allclose(bundle["models"]["ridge"].named_steps["standardscaler"].mean_, training[FEATURES].mean())
-        train_symbol(self.cfg, self.store, "SPY", b)
-        self.assertEqual(self.store.get("model:SPY")["version"], meta["version"])
-
-    def test_costs_stop_and_ambiguous_intrabar_paths(self):
-        frame = dataset(bars()).iloc[:10].copy()
-        frame["target"] = .01
-        frame["low_next"] = frame.entry * .90
-        frame["high_next"] = frame.entry * 1.20
-        result = evaluate(frame, np.ones(10), self.cfg)
-        self.assertLess(result["net_return"], 0)
-        self.assertEqual(evaluate(frame, np.zeros(10), self.cfg)["net_return"], 0)
-
-
 class ResearchTests(unittest.TestCase):
-    def setUp(self):
-        self.f = {"eligible": True, "forecast_signal": "BUY", "bar_at": "bar", "models": models("BUY")}
-        self.two = {**self.f, "models": models("BUY", "BUY", "HOLD")}
-        self.r = {"status": "ready", "action": "BUY", "bar_at": "bar", "at": utcnow()}
-
-    def test_three_of_four_votes_trade(self):
-        # All three models agree: a neutral or opposing LLM cannot block the trade.
-        for news in ("BUY", "HOLD", "SELL"):
-            self.assertEqual(combine(self.f, {**self.r, "action": news})[0], "BUY")
-        # Two models need the LLM as the third vote.
-        self.assertEqual(combine(self.two, self.r)[0], "BUY")
-        self.assertEqual(combine(self.two, {**self.r, "action": "HOLD"})[0], "HOLD")
-        self.assertEqual(combine(self.two, {**self.r, "action": "SELL"})[0], "HOLD")
-        self.assertEqual(combine({**self.f, "eligible": False}, self.r)[0], "HOLD")
-        self.assertEqual(combine({**self.f, "models": models("SELL")}, {**self.r, "action": "HOLD"})[0], "SELL")
-        self.assertEqual(combine(self.two, {**self.r, "action": "HOLD"}, min_votes=2)[0], "BUY")
-
     def test_missing_stale_or_misaligned_news_abstains(self):
+        now, forecast = datetime.now(timezone.utc), {"bar_at": "bar"}
+        news = {"status": "ready", "action": "SELL", "bar_at": "bar", "at": (now + timedelta(minutes=1)).isoformat()}
+        self.assertEqual(news_vote(forecast, news, now), "SELL")
         # The once-per-day opinion stays valid for its daily bar, including over a weekend.
-        self.assertEqual(combine(self.two, {**self.r, "at": (datetime.now(timezone.utc)-timedelta(days=3)).isoformat()})[0], "BUY")
-        for r in (None, {**self.r, "status": "unavailable"}, {**self.r, "bar_at": "other"},
-                  {**self.r, "at": (datetime.now(timezone.utc)-timedelta(days=5)).isoformat()}):
-            self.assertEqual(combine(self.f, r)[0], "BUY")
-            self.assertEqual(combine(self.two, r)[0], "HOLD")
+        self.assertEqual(news_vote(forecast, {**news, "at": (now - timedelta(days=3)).isoformat()}, now), "SELL")
+        for r in (None, {**news, "status": "unavailable"}, {**news, "bar_at": "other"}, {**news, "at": "invalid"},
+                  {**news, "at": (now - timedelta(days=5)).isoformat()}, {**news, "action": "SHORT"}):
+            self.assertEqual(news_vote(forecast, r, now), "HOLD")
 
     def test_fabricated_citations_invalid_actions_and_nonfinite_confidence(self):
         valid = {"action": "BUY", "confidence": .8, "rationale": "Positive earnings", "source_ids": [1]}
@@ -156,17 +103,21 @@ class ExecutionTests(TempCase):
         self.account = {"status":"ACTIVE", "equity":"10000", "cash":"10000", "buying_power":"20000"}
         self.store.set("entries_enabled", True)
 
-    def execute(self, action="BUY", positions=None, orders=None, **kwargs):
-        return self.executor.execute("SPY", action, "2026-10-14", self.account, positions or [], orders or [], **kwargs)
+    def execute(self, action="BUY", positions=None, orders=None, stop_fraction=.15, **kwargs):
+        return self.executor.execute("SPY", action, "2026-10-14", self.account, positions or [], orders or [],
+                                     stop_fraction=stop_fraction, **kwargs)
 
-    def test_whole_share_bracket_single_atomic_order_and_no_duplicates(self):
+    def test_nothing_is_bought_without_a_stop(self):
+        self.assertIn("Stop-Loss fehlt", self.execute(stop_fraction=None))
+        self.broker.submit.assert_not_called()
+
+    def test_shares_and_their_stop_are_one_atomic_order_without_duplicates(self):
         self.execute()
         self.execute()
         self.broker.submit.assert_called_once()
         payload = self.broker.submit.call_args.args[0]
-        self.assertEqual(payload["order_class"], "bracket")
-        self.assertEqual(payload["qty"], "9")
-        self.assertIn("stop_loss", payload)
+        self.assertEqual((payload["order_class"], payload["qty"]), ("oto", "6"))  # 1 % risk at a 15 % stop
+        self.assertEqual(payload["stop_loss"], {"stop_price": "85.00"})
         self.assertEqual(self.store.orders()[0]["status"], "new")
 
     def test_timeout_is_persisted_and_never_blindly_retried(self):
@@ -181,7 +132,7 @@ class ExecutionTests(TempCase):
 
     def test_reconciliation_uses_actual_fill(self):
         self.execute()
-        self.broker.order.return_value={"id":"broker1", "status":"filled", "filled_qty":"9", "filled_avg_price":"100.10"}
+        self.broker.order.return_value={"id":"broker1", "status":"filled", "filled_qty":"6", "filled_avg_price":"100.10"}
         self.assertTrue(self.executor.reconcile())
         self.assertEqual(self.store.orders()[0]["filled_avg_price"], "100.10")
 
@@ -301,26 +252,6 @@ class EngineTests(TempCase):
             with self.assertRaises(RuntimeError): InstanceLock(path)
         finally:
             first.close()
-
-    def test_training_memory_limit_terminates_worker(self):
-        engine=Engine(self.cfg,self.store)
-        engine.trainer=Mock(pid=123)
-        engine.trainer.is_alive.return_value=True
-        with patch('app.engine.psutil.Process') as process:
-            process.return_value.memory_info.return_value.rss=5*1024**3
-            engine.training_tick()
-        engine.trainer.terminate.assert_called_once()
-        self.assertEqual(self.store.get('training')['status'],'resource limit reached')
-
-    def test_training_timeout_terminates_worker(self):
-        engine=Engine(self.cfg,self.store)
-        engine.trainer=Mock(pid=123)
-        engine.trainer.is_alive.return_value=True
-        engine.training_started=0
-        with patch('app.engine.psutil.Process') as process, patch('app.engine.time.monotonic',return_value=2000):
-            process.return_value.memory_info.return_value.rss=100*1024**2
-            engine.training_tick()
-        engine.trainer.terminate.assert_called_once()
 
 
 if __name__ == "__main__": unittest.main()

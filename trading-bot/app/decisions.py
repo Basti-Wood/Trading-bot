@@ -1,4 +1,5 @@
 """Translate a market outlook into an action for this strategy's holdings."""
+from .allocation import NAMES
 
 
 def position_context(config, store, symbol, positions):
@@ -16,6 +17,11 @@ def position_context(config, store, symbol, positions):
     }
 
 
+def not_ours(owner):
+    """Why this bot leaves shares alone that another bot or the user bought."""
+    return f"Diese Aktien gehören {f'dem {NAMES[owner]}' if owner in NAMES else 'dir selbst'}; dieser Bot fasst sie nicht an"
+
+
 def position_decision(signal, reason, position):
     """Neutral is WAIT when flat, HOLD when owned; only bearish evidence sells.
 
@@ -23,18 +29,15 @@ def position_decision(signal, reason, position):
     engine before forecasts and override this discretionary decision.
     """
     if position["qty"] < 0:
-        return "WAIT", "Existing short position requires manual review; bot is long-only"
+        return "WAIT", "Leerverkaufte Aktie auf dem Konto; bitte selbst prüfen, der Bot fasst sie nicht an"
     if position["qty"] > 0 and not position["owned"]:
-        owner = position["strategy"] or "external"
-        return "WAIT", f"Position belongs to {owner}; this strategy leaves it unchanged"
+        return "WAIT", not_ours(position["strategy"])
     if position["owned"]:
         if signal == "SELL":
-            return "SELL", reason + "; sell regardless of current profit or loss"
+            return "SELL", reason + "; wird verkauft, egal ob mit Gewinn oder Verlust"
         if signal == "BUY":
-            return "HOLD", reason + "; keep the existing shares without adding to the position"
-        return "HOLD", "Keep the existing shares; " + reason
+            return "HOLD", reason + "; schon im Depot, kein Nachkauf"
+        return "HOLD", reason + "; bleibt im Depot"
     if signal == "BUY":
         return "BUY", reason
-    if signal == "SELL":
-        return "WAIT", reason + "; no shares owned, so no sale or short position requested"
-    return "WAIT", "No shares owned; " + reason
+    return "WAIT", reason

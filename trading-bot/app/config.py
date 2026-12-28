@@ -50,6 +50,13 @@ class Config:
     # account's peak at which it sells everything and waits for a manual reset.
     trend_stop_loss: float = .20
     trend_max_drawdown: float = .30
+    # Prediction-Bot (app/forecast.py): it buys when the model expects a stock to beat the market by this much in five
+    # trading days and sells when it expects less than the market. The stop only guards against a crash.
+    prediction_min_edge: float = .003
+    prediction_stop_loss: float = .15
+    # Allowed distance between forecast and real price. A stock whose forecasts typically miss by more gets a
+    # smaller position, and the dashboard counts how often the real price landed inside.
+    prediction_error_margin: float = .03
     # Scalper (app/scalper.py): very liquid stocks traded all day for a small profit target per share.
     scalp_symbols: tuple = ("SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMD", "TSLA", "AMZN", "META", "GOOGL")
     scalp_horizon: int = 10             # minutes until the time exit
@@ -72,8 +79,6 @@ class Config:
     scan_interval_minutes: int = 30
     scan_min_price: float = 5
     scan_min_dollar_volume: float = 1000000
-    # Of four voters (three models plus the LLM news vote).
-    min_votes: int = 3
     api_key: str = ""
     api_secret: str = ""
     paper: bool = True
@@ -84,11 +89,6 @@ class Config:
     feed: str = "iex"
     history_days: int = 1800
     max_bars: int = 1500
-    retrain_hours: int = 24
-    # Expire each stock's trained model independently, even if its inputs are recent.
-    model_max_age_hours: int = 168
-    training_timeout: int = 900
-    training_memory_mb: int = 4096
     # Sizing follows the account: this share of current equity, optionally capped in dollars (0 = no cap).
     capital_fraction: float = 1.
     capital: float = 0
@@ -106,14 +106,10 @@ class Config:
     cooldown_losses: int = 3
     cooldown_hours: float = 24.
     daily_loss: float = .02
+    # Widest stop of the Scalper, and the Trading-Loop's stop while risiko.py has none.
     stop_loss: float = .05
-    take_profit: float = .10
-    cost_bps: float = 10
-    edge_bps: float = 10
+    # Trading 212: fall from the account's peak at which the Prediction-Bot stops there.
     max_drawdown: float = .15
-    min_trades: int = 5
-    feedback_weight: float = 2.0
-    validation_bars: int = 30
     llm_url: str = "https://ai.bastiwood.com/v1"
     llm_key: str = ""
     llm_models: tuple = ()
@@ -138,14 +134,9 @@ class Config:
     trading212_instruments: Path = None
     trading212_capital_fraction: float = 1.
     trading212_capital_cap: float = 0.
-    # Of the three models (no news vote exists for non-US listings): 2 = majority.
-    trading212_min_votes: int = 2
-    # Demo account only: models that have not passed validation may still trade on a majority vote,
-    # so the prediction book gathers real results. Never applies to a live account.
-    trading212_research_trades: bool = True
-    # Index listing for the European market posture (app/regime.py); must be in the instruments file.
+    # Index fund for the forecasts of and the market posture around the non-US listings; must be in the instruments file.
     trading212_benchmark: str = "EXS1d_EQ"
-    # Internal data/training identity; the public account remains Alpaca by default.
+    # Internal data identity; the public account remains Alpaca by default.
     broker_name: str = "alpaca"
     trading212_allow_fx: bool = False
     twelvedata_key: str = ""
@@ -157,8 +148,6 @@ class Config:
     def __post_init__(self):
         if self.broker_name not in {"alpaca", "trading212"}:
             raise ValueError("Unknown broker context")
-        if self.trading212_min_votes not in {2, 3}:
-            raise ValueError("TRADING212_MIN_AGREEING_VOTES must be 2 or 3")
         if self.trading212_enabled and self.trading_mode != "both" and not self.coordinated:
             raise ValueError("Trading 212's trading-loop requires TRADING_MODE=both")
         if not re.fullmatch(r"[A-Z]{3}", self.reporting_currency):
@@ -197,15 +186,12 @@ class Config:
             raise ValueError("MAX_CAPITAL_USD must be 0 (no cap) or between 100 and 10000000")
         bounds = {"capital_fraction": (.01, 1), "position_fraction": (.01, .20),
                   "gross_fraction": (.01, .80), "daily_loss": (.001, .10),
-                  "stop_loss": (.005, .10), "take_profit": (.01, .30),
-                  "cost_bps": (1, 100), "edge_bps": (0, 100),
-                  "training_memory_mb": (256, 4096), "training_timeout": (10, 1800),
-                  "history_days": (400, 3000), "max_bars": (300, 2000),
-                  "retrain_hours": (12, 168), "model_max_age_hours": (12, 720), "port": (1, 65535), "feedback_weight": (1, 3),
-                  "validation_bars": (20, 120), "scan_candidates": (1, 50),
+                  "stop_loss": (.005, .10), "prediction_min_edge": (0, .05), "prediction_stop_loss": (.03, .50),
+                  "prediction_error_margin": (.005, .20),
+                  "history_days": (400, 3000), "max_bars": (300, 2000), "port": (1, 65535), "scan_candidates": (1, 50),
                   "scan_interval_minutes": (15, 1440), "scan_min_price": (1, 10000),
                   "scan_min_dollar_volume": (100000, 10000000000),
-                  "strategy_fraction": (.05, 1), "min_votes": (2, 4),
+                  "strategy_fraction": (.05, 1),
                   "trend_stop_loss": (.05, .50), "trend_max_drawdown": (.10, .80),
                   "loop_timeout": (10, 1800),
                   "loop_join_bars": (0, 20), "loop_join_max_gain": (0, .10),
@@ -260,10 +246,6 @@ class Config:
                                               for v in (self.trading212_key, self.trading212_secret))
 
     @property
-    def threshold(self):
-        return (2 * self.cost_bps + self.edge_bps) / 10000
-
-    @property
     def poll_seconds(self):
         return 60 if self.trading_mode == "daily" else 15
 
@@ -275,6 +257,9 @@ class Config:
             scalp_symbols=tuple(s.strip().upper() for s in env_value("SCALP_SYMBOLS", "SPY,QQQ,AAPL,MSFT,NVDA,AMD,TSLA,AMZN,META,GOOGL").split(",") if s.strip()),
             trend_stop_loss=float(env_value("TREND_STOP_LOSS", ".20")),
             trend_max_drawdown=float(env_value("TREND_MAX_DRAWDOWN", ".30")),
+            prediction_min_edge=float(env_value("PREDICTION_MIN_EDGE", ".003")),
+            prediction_stop_loss=float(env_value("PREDICTION_STOP_LOSS", ".15")),
+            prediction_error_margin=float(env_value("PREDICTION_ERROR_MARGIN", ".03")),
             scalp_horizon=int(env_value("SCALP_HOLD_MINUTES", "10")),
             scalp_min_profit=float(env_value("SCALP_MIN_PROFIT_USD", ".05")),
             scalp_atr_mult=float(env_value("SCALP_ATR_MULTIPLE", "1")),
@@ -290,18 +275,11 @@ class Config:
             scan_interval_minutes=int(os.getenv("SCAN_INTERVAL_MINUTES", "30")),
             scan_min_price=float(os.getenv("SCAN_MIN_PRICE", "5")),
             scan_min_dollar_volume=float(os.getenv("SCAN_MIN_DOLLAR_VOLUME", "1000000")),
-            min_votes=int(os.getenv("MIN_AGREEING_VOTES", "3")),
             api_key=os.getenv("ALPACA_API_KEY", "").strip(), api_secret=os.getenv("ALPACA_SECRET_KEY", "").strip(),
             paper=flag("ALPACA_PAPER", True), allow_live=flag("ALLOW_LIVE_TRADING"),
             password=os.getenv("DASHBOARD_PASSWORD", ""), host=os.getenv("HOST", "127.0.0.1"),
             port=int(os.getenv("PORT", "1337")), feed=os.getenv("ALPACA_DATA_FEED", "iex"),
             history_days=int(os.getenv("HISTORY_DAYS", "1800")), max_bars=int(os.getenv("MAX_BARS", "1500")),
-            retrain_hours=int(os.getenv("RETRAIN_HOURS", "24")),
-            model_max_age_hours=int(os.getenv("MODEL_MAX_AGE_HOURS", "168")),
-            training_timeout=int(os.getenv("TRAINING_TIMEOUT_SECONDS", "900")),
-            training_memory_mb=int(os.getenv("TRAINING_MEMORY_MB", "4096")),
-            feedback_weight=float(os.getenv("FEEDBACK_SAMPLE_WEIGHT", "2")),
-            validation_bars=int(os.getenv("VALIDATION_BARS", "30")),
             capital=float(os.getenv("MAX_CAPITAL_USD", "0")),
             capital_fraction=float(os.getenv("CAPITAL_FRACTION", "1")),
             position_fraction=float(os.getenv("MAX_POSITION_FRACTION", ".10")),
@@ -314,8 +292,7 @@ class Config:
             cooldown_losses=int(env_value("COOLDOWN_LOSING_TRADES", "3")),
             cooldown_hours=float(env_value("COOLDOWN_HOURS", "24")),
             daily_loss=float(os.getenv("MAX_DAILY_LOSS", ".02")),
-            stop_loss=float(os.getenv("STOP_LOSS", ".05")), take_profit=float(os.getenv("TAKE_PROFIT", ".10")),
-            cost_bps=float(os.getenv("COST_BPS_PER_SIDE", "10")), edge_bps=float(os.getenv("MIN_EDGE_BPS", "10")),
+            stop_loss=float(os.getenv("STOP_LOSS", ".05")),
             llm_url=os.getenv("FREELLM_BASE_URL", "https://ai.bastiwood.com/v1").rstrip("/"),
             llm_key=os.getenv("FREELLM_API_KEY", ""),
             llm_models=tuple(s.strip() for s in os.getenv("FREELLM_MODELS", "").split(",") if s.strip()),
@@ -332,9 +309,7 @@ class Config:
             trading212_instruments=(Path(__file__).resolve().parent.parent / os.getenv("TRADING212_INSTRUMENTS_FILE", "config/trading212-instruments.json")).resolve(),
             trading212_capital_fraction=float(os.getenv("TRADING212_CAPITAL_FRACTION", "1")),
             trading212_capital_cap=float(os.getenv("TRADING212_CAPITAL_CAP", "0")),
-            trading212_min_votes=int(os.getenv("TRADING212_MIN_AGREEING_VOTES", "2")),
             trading212_allow_fx=flag("TRADING212_ALLOW_FX"),
-            trading212_research_trades=flag("TRADING212_PAPER_RESEARCH_TRADES", True),
             trading212_benchmark=env_value("TRADING212_BENCHMARK", "EXS1d_EQ"),
             twelvedata_key=os.getenv("TWELVEDATA_API_KEY", "").strip(),
             trading212_data_source=env_value("TRADING212_DATA_SOURCE", "yahoo").lower(),
