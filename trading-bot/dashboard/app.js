@@ -53,18 +53,18 @@ function renderModels() {
   $('feedback-scores').innerHTML=Object.entries(feedback.scores||{}).map(([id,s])=>`<tr><td>${escape(names[id]||id)}</td><td>${escape(s.observations)}</td><td>${(s.mae*100).toFixed(3)} percentage points</td><td>${(s.direction_accuracy*100).toFixed(1)}%</td></tr>`).join('') || '<tr><td colspan="4" class="empty">Scores appear after the forecast horizon completes.</td></tr>';
   $('feedback-latest').innerHTML=(feedback.latest||[]).map(e=>`<div class="log-row"><time>${time(e.bar_at)}</time><span>Predicted ${percent(e.expected_return)} · observed ${percent(e.actual_return)} · model ${escape(e.model_version)}</span></div>`).join('');
 }
-const BOT_TEXT={daily:'Drei Prognose-Modelle plus eine News-Stimme pro Aktie.',loop:'Tageskerzen: wählt pro Aktie die beste grüne aktive Version nach Rendite, dann Drawdown.',scalp:'Viele kurze Trades den ganzen Tag auf liquiden Aktien; kauft nur, was im Morgen-Test nach Kosten Gewinn gemacht hat.'};
-const BOT_NAMES={daily:'Prediction-Bot',loop:'Trading-Loop',scalp:'Scalper'};
+const BOT_TEXT={trend:'Hält den S&P 500 und den Nasdaq 100, solange sie über ihrem 200-Tage-Schnitt liegen, sonst Bargeld. Dieselbe Regel läuft auf Trading 212.',daily:'Drei Prognose-Modelle plus eine News-Stimme pro Aktie.',loop:'Tageskerzen: wählt pro Aktie die beste grüne aktive Version nach Rendite, dann Drawdown.',scalp:'Viele kurze Trades den ganzen Tag auf liquiden Aktien; kauft nur, was im Morgen-Test nach Kosten Gewinn gemacht hat.'};
+const BOT_NAMES={trend:'Trend-Bot',daily:'Prediction-Bot',loop:'Trading-Loop',scalp:'Scalper'};
 const allocBots=()=>(state?.strategies||[]).map(st=>st.id).filter(id=>id in BOT_NAMES);
 const pct = value => value == null ? '—' : `${value > 0 ? '+' : ''}${Number(value).toFixed(1)} %`;
 let allocDirty=false;
 function traderCards(s) {
-  const bots=(s.strategies||[]).map(st=>`<article class="panel trader-card"><div class="top section-title"><span class="number">${escape(st.name.toUpperCase())}</span><span class="pill">${st.halt?'DRAWDOWN-STOPP':st.entries_enabled?'EINSTIEGE AN':'PAUSIERT'}</span></div><span class="amount">${money(st.capital_ceiling)}</span><span class="small muted">Gewichtung ${st.weight ?? '—'} · ${Math.round(st.capital_fraction*100)} % vom Bot-Budget · investiert höchstens ${money(st.gross_ceiling)}</span><p class="small muted">${escape(BOT_TEXT[st.id]||'')}</p>${st.cooldown?.active?`<p class="small sell">${escape(st.cooldown.reason)}</p>`:st.cooldown?.losses?`<p class="small muted">${st.cooldown.losses} Verlust-Trade(s) in Folge (Pause ab ${st.cooldown.limit})</p>`:''}<span class="small muted ${st.engine.status==='error'?'sell':''}">${escape(st.engine.status==='error'?'Fehler: '+(st.engine.message||''):st.engine.status)}${!st.id.startsWith('loop')?` / Training: ${escape(st.training.status)}${st.training.message?` <span class="muted">(${escape(st.training.message)})</span>`:''}`:''}</span><div class="strategy-actions">${st.id==='scalp'?'<a class="button" href="#scalper">Scalper ansehen</a>':st.id.startsWith('loop')?'<a class="button" href="#loop">Strategien</a>':`<button data-view="${escape(st.id)}" aria-pressed="${st.id===selectedStrategy}">${st.id===selectedStrategy?'Prognosen sichtbar':'Prognosen ansehen'}</button>`}<button data-strategy="${escape(st.id)}" data-action="${st.entries_enabled?'pause':'resume'}" ${!s.configured?'disabled':''}>${st.entries_enabled?'Einstiege pausieren':'Einstiege einschalten'}</button></div></article>`);
+  const bots=(s.strategies||[]).map(st=>`<article class="panel trader-card"><div class="top section-title"><span class="number">${escape(st.name.toUpperCase())}</span><span class="pill">${st.halt?'DRAWDOWN-STOPP':st.entries_enabled?'EINSTIEGE AN':'PAUSIERT'}</span></div><span class="amount">${money(st.capital_ceiling)}</span><span class="small muted">Gewichtung ${st.weight ?? '—'} · ${Math.round(st.capital_fraction*100)} % vom Bot-Budget · investiert höchstens ${money(st.gross_ceiling)}</span><p class="small muted">${escape(BOT_TEXT[st.id]||'')}</p>${st.cooldown?.active?`<p class="small sell">${escape(st.cooldown.reason)}</p>`:st.cooldown?.losses?`<p class="small muted">${st.cooldown.losses} Verlust-Trade(s) in Folge (Pause ab ${st.cooldown.limit})</p>`:''}<span class="small muted ${st.engine.status==='error'?'sell':''}">${escape(st.engine.status==='error'?'Fehler: '+(st.engine.message||''):st.engine.status)}${!['loop','trend'].includes(st.id)?` / Training: ${escape(st.training.status)}${st.training.message?` <span class="muted">(${escape(st.training.message)})</span>`:''}`:''}</span><div class="strategy-actions">${st.id==='trend'?'<a class="button" href="#trend">Trend-Bot ansehen</a>':st.id==='scalp'?'<a class="button" href="#scalper">Scalper ansehen</a>':st.id.startsWith('loop')?'<a class="button" href="#loop">Strategien</a>':`<button data-view="${escape(st.id)}" aria-pressed="${st.id===selectedStrategy}">${st.id===selectedStrategy?'Prognosen sichtbar':'Prognosen ansehen'}</button>`}<button data-strategy="${escape(st.id)}" data-action="${st.entries_enabled?'pause':'resume'}" ${!s.configured?'disabled':''}>${st.entries_enabled?'Einstiege pausieren':'Einstiege einschalten'}</button></div></article>`);
   $('strategy-cards').innerHTML=bots.join('');
 }
 function allocationValues() {
   return {capital_fraction:Number($('alloc-fraction').value)/100, capital_cap:Number($('alloc-cap').value||0),
-    weights:Object.fromEntries(allocBots().map(bot=>[bot,Number($('alloc-'+bot).value)])),
+    weights:Object.fromEntries(allocBots().map(bot=>[bot,Number($('alloc-'+bot).value)])), trend_filter:$('trend-filter').checked,
     sizing:{position_fraction:Number($('size-position').value), gross_fraction:Number($('size-gross').value),
       risk_per_trade:Number($('size-risk').value), heat:Number($('size-heat').value), quality_scaling:$('size-quality').checked}};
 }
@@ -77,6 +77,7 @@ function fillAllocation(a) {
   $('alloc-fraction').value=Math.round(a.capital_fraction*100); $('alloc-cap').value=a.capital_cap||0;
   for(const label of document.querySelectorAll('#allocation-form [data-bot]')) label.hidden=!allocBots().includes(label.dataset.bot);
   for(const bot of allocBots()) $('alloc-'+bot).value=a.weights[bot]??0;
+  $('trend-filter').checked=a.trend_filter!==false;
   const z=a.sizing||{};
   $('size-position').value=pct100(z.position_fraction); $('size-gross').value=pct100(z.gross_fraction);
   $('size-risk').value=pct100(z.risk_per_trade); $('size-heat').value=pct100(z.heat); $('size-quality').checked=z.quality_scaling!==false;
@@ -88,8 +89,8 @@ function allocationPreview() {
   let budget=equity*v.capital_fraction; if(v.capital_cap) budget=Math.min(budget,v.capital_cap);
   for(const bot of allocBots()) $('out-'+bot).textContent=`${v.weights[bot]} → ${total?Math.round(v.weights[bot]/total*100):0} %`;
   const z=v.sizing, share=bot=>total?budget*v.weights[bot]/total:0;
-  $('allocation-preview').innerHTML=[['Bot-Budget',money(budget)],...allocBots().map(bot=>[BOT_NAMES[bot],`${money(share(bot))} · pro Aktie bis ${money(share(bot)*z.position_fraction/100)}`])].map(([k,x])=>`<div><span>${k}</span><strong>${escape(x)}</strong></div>`).join('');
-  $('allocation-note').textContent=`Jeder Bot investiert höchstens ${z.gross_fraction} % seines Anteils gleichzeitig und höchstens ${z.position_fraction} % pro Aktie. Ein Kauf ist außerdem so klein, dass ein Stop-Loss höchstens ${z.risk_per_trade} % des Bot-Anteils kostet, und alle offenen Positionen zusammen riskieren höchstens ${z.heat} %. ${z.quality_scaling?'Trading-Loop: Aktien mit guter Testqualität bekommen bis 1,25× so viel, schwache bis 0,5×; ein negatives halbes Kelly verhindert den Kauf. ':''}Nach 3 Verlust-Trades in Folge pausiert ein Bot 24 Stunden. Gewichtung 0 heißt: dieser Bot kauft nichts mehr; offene Positionen behalten ihre Schutz-Ausstiege. ${allocDirty?'Noch nicht gespeichert.':''}`;
+  $('allocation-preview').innerHTML=[['Bot-Budget',money(budget)],...allocBots().map(bot=>[BOT_NAMES[bot],`${money(share(bot))} · ${bot==='trend'?'je Index':'pro Aktie'} bis ${money(share(bot)*(bot==='trend'?.49:z.position_fraction/100))}`])].map(([k,x])=>`<div><span>${k}</span><strong>${escape(x)}</strong></div>`).join('');
+  $('allocation-note').textContent=`Der Trend-Bot investiert seinen ganzen Anteil, je zur Hälfte pro Index. Jeder andere Bot investiert höchstens ${z.gross_fraction} % seines Anteils gleichzeitig und höchstens ${z.position_fraction} % pro Aktie. Ein Kauf ist außerdem so klein, dass ein Stop-Loss höchstens ${z.risk_per_trade} % des Bot-Anteils kostet, und alle offenen Positionen zusammen riskieren höchstens ${z.heat} %. ${z.quality_scaling?'Trading-Loop: Aktien mit guter Testqualität bekommen bis 1,25× so viel, schwache bis 0,5×; ein negatives halbes Kelly verhindert den Kauf. ':''}Nach 3 Verlust-Trades in Folge pausiert so ein Bot 24 Stunden. Gewichtung 0 heißt: dieser Bot kauft nichts mehr; offene Positionen behalten ihre Schutz-Ausstiege. ${allocDirty?'Noch nicht gespeichert.':''}`;
   const r=state.market_regime, t=state.trading212?.regime;
   $('regime-note').innerHTML=[`<span class="regime-${escape(r?.state||'angriff')}">${escape(regimeText(r,'Alpaca (USA)'))}</span>`,
     state.trading212?.enabled?`<span class="regime-${escape(t?.state||'angriff')}">${escape(regimeText(t,'Trading 212 (Europa)'))}</span>`:''].filter(Boolean).join('<br>');
@@ -97,9 +98,61 @@ function allocationPreview() {
 function renderAllocation(s) {
   if(!s.allocation) return;
   if(!allocDirty) fillAllocation(s.allocation);
-  $('allocation-saved').textContent=s.allocation.saved_at?`Gespeichert ${time(s.allocation.saved_at)}`:'Standardwerte aus .env';
+  $('allocation-saved').textContent=s.allocation.renewed?'Neu: Trend-Bot 100, alle anderen 0. Deine alten Gewichtungen kannten ihn noch nicht; stell sie ein und speichere.':
+    s.allocation.saved_at?`Gespeichert ${time(s.allocation.saved_at)}`:'Standardwerte aus .env';
   allocationPreview();
 }
+const TREND_BROKERS={alpaca:'Alpaca',trading212:'Trading 212'};
+const trendViews=s=>[{id:'alpaca',view:s.trend?.alpaca,price:'USD',account:'USD'},
+  {id:'trading212',view:s.trading212?.enabled?s.trading212.trend:null,price:'EUR',account:s.trading212?.account?.currency||'EUR'}].filter(b=>b.view);
+const shortDay=d=>d?d.split('-').reverse().slice(0,2).join('.')+'.':'—';
+function renderTrend(s) {
+  const views=trendViews(s), always=s.allocation?.trend_filter===false; $('trend').hidden=!views.length; if(!views.length) return;
+  $('trend-state').textContent=views.map(b=>`${TREND_BROKERS[b.id]}: ${b.view.halt?'DRAWDOWN-STOPP':b.view.entries_enabled?'AN':'PAUSIERT'}`).join(' · ');
+  const t=s.trend||{};
+  $('trend-note').textContent=(always?'Die Trendregel ist aus: Der Bot hält immer beide Fonds, je zur Hälfte. ':
+    'Steigt der Schlusskurs mehr als 2 % über den Durchschnitt der letzten 200 Handelstage, kauft der Bot am nächsten Handelstag einen Fonds auf diesen Index. Fällt er mehr als 2 % darunter, verkauft er und wartet in bar. Dazwischen ändert sich nichts, im Schnitt sind das rund vier Käufe und Verkäufe im Jahr. ')+
+    `Notbremsen: Stop-Loss ${pct100(t.stop_loss)} % unter jedem Kaufkurs (liegt beim Broker), und bei ${pct100(t.max_drawdown)} % Verlust seit dem Höchststand des Kontos verkauft der Bot alles.`;
+  const halted=views.filter(b=>b.view.halt);
+  $('trend-halt').hidden=!halted.length;
+  $('trend-halt').textContent=halted.map(b=>`${TREND_BROKERS[b.id]}: Kontowert ${Number(b.view.halt.drawdown).toFixed(1)} % unter dem Höchststand (Grenze ${b.view.halt.limit} %, ${time(b.view.halt.at)}). Der Trend-Bot verkauft seine Fonds und kauft nichts mehr. Zurücksetzen startet die Messung neu; Einstiege schaltest du danach selbst wieder ein.`).join(' ');
+  $('trend-actions').innerHTML=views.map(b=>b.view.halt?`<button type="button" data-trend="reset_peak" data-broker="${b.id}">${TREND_BROKERS[b.id]}: Höchststand zurücksetzen</button>`:
+    `<button type="button" data-trend="${b.view.entries_enabled?'pause':'resume'}" data-broker="${b.id}">${TREND_BROKERS[b.id]}: Einstiege ${b.view.entries_enabled?'pausieren':'einschalten'}</button>`).join('');
+  $('trend-rows').innerHTML=views.flatMap(b=>(b.view.rows||[]).map(r=>{
+    const trend=r.up===true?'<b class="buy">▲ aufwärts</b>':r.up===false?'<b class="sell">▼ abwärts</b>':'<b class="hold">unklar</b>';
+    return `<tr><td><small>${TREND_BROKERS[b.id]}</small><br>${escape(r.index)}<br><small class="muted">Signal: ${escape(r.fund||'—')}</small></td><td>${trend}<br><small class="muted">${r.since?`seit ${shortDay(r.since)}`:''}</small></td><td>${money(r.close,b.price)}<br><small class="muted">${shortDay(r.bar_day)} · ${percent(r.distance)} zum Schnitt</small></td><td>${money(r.buy_above,b.price)}<br>${money(r.sell_below,b.price)}</td><td>${r.held?.length?escape(r.held.join(', ')):'keine'}<br><small class="muted">${money(r.value,b.account)} von ${money(r.slot,b.account)}</small></td><td>${signal(r.action||'WAIT')}<br><small class="muted">${escape(r.reason||'')}</small></td></tr>`;})).join('')||
+    '<tr><td colspan="6" class="empty">Wartet auf die ersten Tageskerzen (Broker-Schlüssel in .env nötig).</td></tr>';
+  renderTrendChart(views);
+}
+let trendChart='', trendFetched=0, trendSerial=0;
+async function renderTrendChart(views) {
+  const charts=views.flatMap(b=>(b.view.rows||[]).filter(r=>r.close).map(r=>`${b.id}|${r.index}`));
+  if(!charts.length) return;
+  if(!charts.includes(trendChart)) {trendChart=charts[0];trendFetched=0;}
+  $('trend-chart-tabs').innerHTML=charts.map(x=>{const [broker,index]=x.split('|');return `<button data-trend-chart="${escape(x)}" class="${x===trendChart?'active':''}" aria-pressed="${x===trendChart}">${escape(index)} · ${TREND_BROKERS[broker]}</button>`;}).join('');
+  if(Date.now()-trendFetched<300000) return;
+  trendFetched=Date.now();
+  const serial=++trendSerial, [broker,index]=trendChart.split('|');
+  try {
+    const r=await fetch(`/api/trend/chart/${broker}/${encodeURIComponent(index)}`); const d=await r.json();
+    if(serial!==trendSerial) return;
+    if(!r.ok) throw Error(d.error||'Chartdaten nicht verfügbar');
+    drawTrendChart(d);
+  } catch(err) {if(serial===trendSerial){trendFetched=Date.now()-240000;$('trend-chart').textContent=err.message;$('trend-chart-legend').innerHTML='';}}
+}
+function drawTrendChart(d) {
+  const bars=d.chart?.bars||[], average=d.chart?.average||[], color=PALETTE[0];
+  if(!bars.length) {$('trend-chart').textContent=d.error||'Noch keine Tageskerzen.';$('trend-chart-legend').innerHTML='';return;}
+  const line=factor=>average.map((v,i)=>({i,v:v==null?NaN:v*factor}));
+  const lines=[{name:'200-Tage-Schnitt',color,width:2,points:line(1)},
+    {name:'Kaufgrenze (+2 %)',color,dash:'5 4',width:1,points:line(d.buy_above/d.average)},{name:'Verkaufsgrenze (−2 %)',color,dash:'5 4',width:1,points:line(d.sell_below/d.average)}];
+  $('trend-chart-legend').innerHTML=`<span>${escape(d.fund)} · Tageskerzen</span><span>${swatch(color)} 200-Tage-Schnitt</span><span>gestrichelt: Kaufgrenze (+2 %) und Verkaufsgrenze (−2 %)</span>`;
+  $('trend-chart').innerHTML=candleSvg({bars,lines,currency:d.currency,label:`Tageskerzen ${d.fund} mit 200-Tage-Schnitt, Kauf- und Verkaufsgrenze`,time:x=>x,tick:shortDay});
+}
+$('trend-chart-tabs').addEventListener('click',e=>{const b=e.target.closest('[data-trend-chart]');if(b&&state){trendChart=b.dataset.trendChart;trendFetched=0;renderTrendChart(trendViews(state));}});
+$('trend-actions').addEventListener('click',e=>{const b=e.target.closest('[data-trend]');if(!b) return;
+  if(b.dataset.trend==='reset_peak'&&!confirm('Höchststand zurücksetzen? Die Messung beginnt dann beim aktuellen Kontowert neu, und Einstiege bleiben aus, bis du sie einschaltest.')) return;
+  (b.dataset.broker==='trading212'?trading212Control:control)(b.dataset.trend,'trend');});
 const LOOP_STATUS={bereit:['BEREIT','buy'],gruen:['GRÜN','buy'],rot:['ROT','sell'],geaendert:['GEÄNDERT','hold'],veraltet:['NEU TESTEN','hold'],ungetestet:['UNGETESTET','hold'],nicht_handelbar:['NICHT HANDELBAR','hold']};
 function renderLoop(s) {
   const l=s.loop; $('loop').hidden=!l; if(!l) return;
@@ -131,7 +184,7 @@ function render(s) {
   const parallel=s.portfolio_mode==='both', strategies=s.strategies||[];
   $('bots').hidden=!parallel;
   if(parallel) { traderCards(s); renderAllocation(s); }
-  renderLoop(s); renderNewsReport(s);
+  renderTrend(s); renderLoop(s); renderNewsReport(s);
   const universe=s.universe||{};
   $('strategy-label').textContent='DAILY';
   $('strategy-summary').textContent=`Daily forecasts. New regular-session entries: 09:35-09:59 New York time. ${s.settings.queue_daily_orders?'When closed, limit orders may queue for the next regular session and can fill from its open.':'Closed-market queuing is disabled.'}`;
@@ -348,6 +401,7 @@ function drawScalperChart(d) {
   $('scalp-chart-note').textContent=`${d.day} · New Yorker Zeit · aktualisiert ${time(d.at)}. ${lv?`Gestrichelt: Gewinnziel und Stop ab der letzten Kerze, für die der Scalper eine Chance von ${Math.round((lv.probability||0)*100)} % berechnet hat.`:'Noch keine aktuelle Schätzung (Aktie im Morgen-Test nicht bestanden oder Börse geschlossen).'}`;
 }
 $('scalp-chart-symbols').addEventListener('click',e=>{const b=e.target.closest('[data-scalp-chart]');if(b){scalpChartSymbol=b.dataset.scalpChart;scalpChartFetched=0;if(state?.scalper)renderScalperChart(state.scalper);}});
+let t212Seen=false;
 function renderTrading212(s) {
   const t=s.trading212; $('trading212').hidden=!t?.enabled; if(!t?.enabled)return;
   $('t212-state').textContent=`${t.mode.toUpperCase()} · ${t.engine.status.toUpperCase()}`;
@@ -355,8 +409,10 @@ function renderTrading212(s) {
   $('t212-toggle').disabled=!t.configured;
   const account=t.account,code=account?.currency||'EUR';
   const budget=Math.min(Number(account?.equity||0)*t.capital_fraction,t.capital_cap||Infinity);
-  $('t212-note').textContent=`${t.engine.message||t.engine.status} · Entries ${t.entries_enabled?'enabled':'paused'} · budget ${money(budget,code)} from this account only · ${t.allow_fx?'Foreign-currency orders allowed (FX fees may apply)':'Same-currency entries only'} · Kursdaten: ${t.data_source==='yahoo'?'Yahoo Finance (kostenlos)':'Twelve Data'+(t.data_configured?'':' – TWELVEDATA_API_KEY fehlt')} · ${t.mappings?.error?`Liste ${escape(t.mappings.file)}: ${escape(t.mappings.error)}`:`${t.mappings?.count??0} Werte aus ${escape(t.mappings?.file||'')} geladen`}${t.halt?' · DRAWDOWN STOP ACTIVE':''}`;
-  if(t.ready_problem&&!t.entries_enabled) $('t212-note').textContent+=` · Noch nicht startklar: ${t.ready_problem}. Die Alpaca-Bots laufen davon unabhängig.`;
+  const share=book=>`${Math.round((book?.share??0)*100)} % = ${money(budget*(book?.share??0),code)}`;
+  if(!t212Seen) {t212Seen=true;$('t212-old').open=(t.prediction?.share||0)+(t.loop?.share||0)>0;}
+  $('t212-note').textContent=`${t.engine.message||t.engine.status} · Entries ${t.entries_enabled?'enabled':'paused'} · budget ${money(budget,code)} from this account only · ${t.allow_fx?'Foreign-currency orders allowed (FX fees may apply)':'Same-currency entries only'} · Kursdaten: ${t.data_source==='yahoo'?'Yahoo Finance (kostenlos)':'Twelve Data'+(t.data_configured?'':' – TWELVEDATA_API_KEY fehlt')} · ${t.mappings?.error?`Liste ${escape(t.mappings.file)}: ${escape(t.mappings.error)}`:`${t.mappings?.count??0} Werte aus ${escape(t.mappings?.file||'')} geladen`}${t.halt?' · DRAWDOWN STOP ACTIVE':''}. Aufteilung nach den Gewichtungen oben: Trend-Bot ${share(t.trend)}, Prediction-Bot ${share(t.prediction)}, Trading-Loop ${share(t.loop)}.`;
+  if(t.ready_problem&&!t.entries_enabled) $('t212-note').textContent+=` Noch nicht startklar: ${t.ready_problem}. Die Alpaca-Bots laufen davon unabhängig.`;
   const prediction=t.prediction||{},lp=t.loop||{},training=prediction.training||{};
   const data=t.data_status||{},evaluation=t.loop_evaluation||{};
   $('t212-aliases').textContent=Object.entries(t.mapping_resolution?.aliases||{}).map(([old,current])=>`${old} → ${current} (ISIN, Börse und Währung geprüft)`).join(' · ');
@@ -368,8 +424,8 @@ function renderTrading212(s) {
   $('t212-loop-toggle').textContent=lp.entries_enabled?'Pause loop entries':'Enable loop entries';
   $('t212-daily-toggle').disabled=$('t212-loop-toggle').disabled=!t.configured;
   $('t212-train').disabled=!t.configured||['running','starting'].includes(training.status);
-  $('t212-training').textContent=`${training.status||'Waiting for data'}${training.symbol?' · '+training.symbol:''}${training.message?' · '+training.message:''} · Aufteilung des Trading-212-Kontos (keine Gewichtung nötig): Prognosen ${Math.round((prediction.share??.5)*100)} % = ${money(budget*(prediction.share??.5),code)}, Trading-Loop ${Math.round((lp.share??.5)*100)} % = ${money(budget*(lp.share??.5),code)} · ${prediction.min_votes||3}/3 model votes required. ${prediction.ready_problem||''}${lp.ready_problem?' · Loop: '+lp.ready_problem:''}`
-    +` · ${regimeText(t.regime,'Marktlage')}`+(t.sizing?` · pro Aktie höchstens ${pct100(t.sizing.position_fraction)} %, investiert höchstens ${pct100(t.sizing.gross_fraction)} % je Buch`:'')
+  $('t212-training').textContent=`${training.status||'Waiting for data'}${training.symbol?' · '+training.symbol:''}${training.message?' · '+training.message:''} · ${prediction.min_votes||3}/3 model votes required. ${prediction.ready_problem||''}${lp.ready_problem?' · Loop: '+lp.ready_problem:''}`
+    +` · ${regimeText(t.regime,'Marktlage')}`+(t.sizing?` · pro Aktie höchstens ${pct100(t.sizing.position_fraction)} %, investiert höchstens ${pct100(t.sizing.gross_fraction)} % (Prognosen und Trading-Loop)`:'')
     +Object.entries(t.cooldown||{}).filter(([,c])=>c.active).map(([m,c])=>` · ${m==='loop'?'Trading-Loop':'Prognosen'}: ${c.reason}`).join('');
   $('t212-predictions').innerHTML=(prediction.stocks||[]).map(r=>`<tr><td>${escape(r.symbol)}</td><td>${(r.models||[]).map(m=>`<div>${escape(m.name)}: ${outlook(m.signal)} ${percent(m.expected_return)}</div>`).join('')||'Waiting for trained models'}</td><td>${percent(r.expected_return)}</td><td>${r.eligible===true?'Validated':r.eligible===false?(r.research_trade?'Nicht bestanden – Forschungs-Trades erlaubt (nur Demokonto)':'Research only: validation did not pass'):'Not trained'}<br><small>${escape(r.quality?.status||'waiting')}<br>${escape((r.validation?.reasons||[]).join('; '))}</small></td><td>${signal(r.action||'WAIT')}<br><small>${escape(r.reason)}</small></td></tr>`).join('')||'<tr><td colspan="5" class="empty">Daily data is loading. Each stock trains independently; one missing listing does not stop the others.</td></tr>';
   $('t212-training-log').innerHTML=(prediction.training_history||[]).map(e=>`<div class="log-row"><time>${time(e.at)}</time><span>${escape(e.symbol||'')} ${escape(e.model||'')} · ${escape(e.message)}</span></div>`).join('');

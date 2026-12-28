@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 
-CHILD_MODES = ("loop", "scalp")
+CHILD_MODES = ("trend", "loop", "scalp")
 
 
 def readonly_token_problem(config):
@@ -46,6 +46,10 @@ def flag(name, default=False):
 class Config:
     data_dir: Path = Path("data")
     symbols: tuple = ("SPY", "QQQ", "IWM")
+    # Trend-Bot (app/trend.py): distance of the safety stop below each purchase, and the fall from the
+    # account's peak at which it sells everything and waits for a manual reset.
+    trend_stop_loss: float = .20
+    trend_max_drawdown: float = .30
     # Scalper (app/scalper.py): very liquid stocks traded all day for a small profit target per share.
     scalp_symbols: tuple = ("SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMD", "TSLA", "AMZN", "META", "GOOGL")
     scalp_horizon: int = 10             # minutes until the time exit
@@ -134,7 +138,6 @@ class Config:
     trading212_instruments: Path = None
     trading212_capital_fraction: float = 1.
     trading212_capital_cap: float = 0.
-    trading212_prediction_share: float = .5
     # Of the three models (no news vote exists for non-US listings): 2 = majority.
     trading212_min_votes: int = 2
     # Demo account only: models that have not passed validation may still trade on a majority vote,
@@ -154,8 +157,6 @@ class Config:
     def __post_init__(self):
         if self.broker_name not in {"alpaca", "trading212"}:
             raise ValueError("Unknown broker context")
-        if not math.isfinite(self.trading212_prediction_share) or not 0 <= self.trading212_prediction_share <= 1:
-            raise ValueError("TRADING212_PREDICTION_SHARE must be between 0 and 1")
         if self.trading212_min_votes not in {2, 3}:
             raise ValueError("TRADING212_MIN_AGREEING_VOTES must be 2 or 3")
         if self.trading212_enabled and self.trading_mode != "both" and not self.coordinated:
@@ -172,16 +173,16 @@ class Config:
             raise ValueError("TRADING212_CAPITAL_CAP must be between 0 and 10000000 in account currency")
         if not self.symbols or len(self.symbols) > 50 or len(set(self.symbols)) != len(self.symbols):
             raise ValueError("Configure 1 to 50 unique US equity/ETF symbols")
-        # "loop" is an internal child strategy of TRADING_MODE=both, never standalone modes.
+        # The child strategies belong to TRADING_MODE=both and are never standalone modes.
         if self.trading_mode not in {"daily", "both", *CHILD_MODES} or self.universe_mode not in {"watchlist", "market"}:
             raise ValueError("TRADING_MODE must be daily or both; UNIVERSE_MODE must be watchlist/market")
         if self.trading_mode in CHILD_MODES and not self.coordinated:
-            raise ValueError("The trading-loop and scalper strategies run only inside TRADING_MODE=both")
+            raise ValueError("The trend, trading-loop and scalper strategies run only inside TRADING_MODE=both")
         if (not self.scalp_symbols or len(self.scalp_symbols) > 30
                 or any(not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", s) for s in self.scalp_symbols)):
             raise ValueError("SCALP_SYMBOLS needs 1 to 30 US stock/ETF symbols")
         if self.trading_mode in {"both", *CHILD_MODES} and not self.paper:
-            raise ValueError("The trading-loop and scalper strategies are currently paper-only")
+            raise ValueError("The trend, trading-loop and scalper strategies are currently paper-only")
         if any(not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,9}", s) for s in self.symbols):
             raise ValueError("Only US equity/ETF symbols are supported")
         if self.feed not in ({"iex", "sip"} if self.broker_name == "alpaca" else {"trading212-yahoo", "trading212-twelvedata"}):
@@ -205,6 +206,7 @@ class Config:
                   "scan_interval_minutes": (15, 1440), "scan_min_price": (1, 10000),
                   "scan_min_dollar_volume": (100000, 10000000000),
                   "strategy_fraction": (.05, 1), "min_votes": (2, 4),
+                  "trend_stop_loss": (.05, .50), "trend_max_drawdown": (.10, .80),
                   "loop_timeout": (10, 1800),
                   "loop_join_bars": (0, 20), "loop_join_max_gain": (0, .10),
                   "scalp_horizon": (2, 60), "scalp_min_profit": (.01, 5), "scalp_atr_mult": (0, 10),
@@ -230,6 +232,11 @@ class Config:
         """The capital this bot may use at the current account equity."""
         base = max(0., equity) * self.capital_fraction
         return min(base, self.capital) if self.capital else base
+
+    @property
+    def trend(self):
+        """The Trend-Bot: index funds above their 200-day average, otherwise cash."""
+        return self.trading_mode == "trend"
 
     @property
     def loop(self):
@@ -266,6 +273,8 @@ class Config:
             data_dir=Path(os.getenv("DATA_DIR", "data")),
             symbols=tuple(s.strip().upper() for s in os.getenv("SYMBOLS", "SPY,QQQ,IWM").split(",") if s.strip()),
             scalp_symbols=tuple(s.strip().upper() for s in env_value("SCALP_SYMBOLS", "SPY,QQQ,AAPL,MSFT,NVDA,AMD,TSLA,AMZN,META,GOOGL").split(",") if s.strip()),
+            trend_stop_loss=float(env_value("TREND_STOP_LOSS", ".20")),
+            trend_max_drawdown=float(env_value("TREND_MAX_DRAWDOWN", ".30")),
             scalp_horizon=int(env_value("SCALP_HOLD_MINUTES", "10")),
             scalp_min_profit=float(env_value("SCALP_MIN_PROFIT_USD", ".05")),
             scalp_atr_mult=float(env_value("SCALP_ATR_MULTIPLE", "1")),
@@ -323,7 +332,6 @@ class Config:
             trading212_instruments=(Path(__file__).resolve().parent.parent / os.getenv("TRADING212_INSTRUMENTS_FILE", "config/trading212-instruments.json")).resolve(),
             trading212_capital_fraction=float(os.getenv("TRADING212_CAPITAL_FRACTION", "1")),
             trading212_capital_cap=float(os.getenv("TRADING212_CAPITAL_CAP", "0")),
-            trading212_prediction_share=float(os.getenv("TRADING212_PREDICTION_SHARE", ".5")),
             trading212_min_votes=int(os.getenv("TRADING212_MIN_AGREEING_VOTES", "2")),
             trading212_allow_fx=flag("TRADING212_ALLOW_FX"),
             trading212_research_trades=flag("TRADING212_PAPER_RESEARCH_TRADES", True),

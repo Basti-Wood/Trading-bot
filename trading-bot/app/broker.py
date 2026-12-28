@@ -116,7 +116,13 @@ class Alpaca:
         raise BrokerError("Incomplete Alpaca funding history; return calculation unavailable")
 
     def cancel(self, order_id):
-        return self.request("DELETE", f"/v2/orders/{quote(order_id, safe='')}")
+        try:
+            self.request("DELETE", f"/v2/orders/{quote(order_id, safe='')}")
+        except BrokerError as exc:
+            # 422: no longer cancelable, e.g. just filled, or the second leg of a bracket whose first leg was
+            # canceled a moment ago. The next poll shows what happened.
+            if exc.status != 422:
+                raise
 
     def bars(self, symbol, now=None):
         now = now or datetime.now(timezone.utc)

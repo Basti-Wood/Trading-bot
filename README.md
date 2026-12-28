@@ -1,15 +1,13 @@
 # Signal Room trading bot
 
-A compact replacement for the original multi-bot/genetic-optimizer project. The implementation and deployment instructions are in [trading-bot/README.md](trading-bot/README.md).
+A dashboard with trading bots for **Alpaca** (US stocks and funds) and **Trading 212 Invest** (European listings), both on paper/demo accounts by default. Setup and all details: [trading-bot/README.md](trading-bot/README.md).
 
-It combines three open-source scikit-learn forecasting models with news analysis through your FreeLLM proxy at `https://ai.bastiwood.com/v1` using an available Llama model. The dashboard shows each model's forecasts, evidence, validation and order outcomes. Alpaca paper trading is the default.
+By default one strategy trades on both brokers, the **Trend-Bot**: it holds the S&P 500 and the Nasdaq 100 while they are above their 200-day average, and cash otherwise. The rule, its test results including the bad years, and its risk limits are in [trading-bot/docs/trend-bot.md](trading-bot/docs/trend-bot.md).
 
-The local forecasting models also learn from saved prediction inputs paired with subsequent observed market returns. Resolved experiences are replayed during scheduled retraining, with recent sessions reserved for validation. The Learning lab reports actual training-example counts and forward prediction errors.
+Three older bots are included and start with weight 0:
 
-Market discovery now screens Alpaca-listed tradable US equities and runs forecasts/news analysis on a bounded shortlist (20 by default). Daily investing and paper day trading run together with `TRADING_MODE=both`, sharing account limits while keeping positions, models and signals separate. Day trading uses five-minute bars, 15-minute forecasts, cooldowns and pre-close exits for its own positions. See the application README for configuration and limits.
+- **Prediction-Bot:** three scikit-learn models per stock, plus one news vote from a Llama model behind your FreeLLM proxy. It learns from its own recorded forecasts.
+- **Trading-Loop:** strategy files from `trading-bot/trading-loop`, stress-tested and tuned per stock.
+- **Scalper:** many short trades a day on liquid US stocks, only where the morning test made money after costs. Alpaca only.
 
-The trading-loop evaluates and ranks strategy versions separately for each stock. The dashboard includes daily per-stock Llama news summaries, a separate market overview and one-minute SVG day-trading charts with playbook indicators and current 15-minute forecasts.
-
-Trading 212 Invest can run the trading-loop on mapped non-US listings alongside Alpaca's US-only execution. Accounts have separate cash, orders, ownership and risk state. The dashboard shows A/B combined equity/return, C/D Alpaca equity/return, and E/F Trading 212 equity/return, with currency conversion and funding adjustments. See [Trading 212 setup](trading-bot/docs/trading212.md) for API permissions, market-data requirements and demo configuration.
-
-Trading 212 now runs the three daily prediction models alongside its daily strategy-file loop. Brokers use independent sessions and cash, with a shared training slot and separate strategy budgets. See the [parallel-strategy setup](trading-bot/docs/trading212.md#parallel-predictions-and-strategy-execution).
+The dashboard shows the money and return of each account and of both together, every decision with its reason, and the orders. You set the share of each bot there. The two accounts have separate cash, orders and risk checks. See [Trading 212 setup](trading-bot/docs/trading212.md) for API permissions and market data.

@@ -1,4 +1,5 @@
 """Off-the-shelf, CPU-only scikit-learn regressors with chronological validation."""
+from datetime import datetime
 import os
 import hashlib
 import json
@@ -165,7 +166,11 @@ def train_symbol(config, store, symbol, bars):
     validation = validation_report(metrics, wf_return, config)
     eligible = passes(metrics, config) and wf_return > 0
     incumbent_metrics = None
-    if old_meta and old_meta.get("eligible"):
+    # Only a validated model that has not expired defends its place. Anything else would block the stock for good:
+    # expired models cannot trade, and unvalidated ones have nothing to defend.
+    incumbent = bool(old_meta and old_meta.get("eligible") and time.time() - datetime.fromisoformat(
+        old_meta.get("created_at") or old_meta["data_through"]).timestamp() <= config.model_max_age_hours * 3600)
+    if incumbent:
         old = load_bundle(config, old_meta)
         if old["trained_through"] >= holdout.index[0].isoformat():
             eligible = False
@@ -183,8 +188,8 @@ def train_symbol(config, store, symbol, bars):
     if input_signature:
         meta["input_signature"] = input_signature
     store.set(f"candidate:{symbol}", meta)
-    if eligible or not old_meta:
-        # Retain a research model even when the first candidate fails. It cannot trade.
+    if eligible or not incumbent:
+        # Keep the newest research model even when it fails the gate. It cannot trade a live account.
         path = config.data_dir / "models"
         path.mkdir(exist_ok=True)
         target = path / meta["file"]
@@ -194,7 +199,8 @@ def train_symbol(config, store, symbol, bars):
         # Keep at most three versions per symbol, including the active model.
         for obsolete in sorted(path.glob(f"{symbol}-*.joblib"), key=lambda p: p.stat().st_mtime, reverse=True)[3:]:
             obsolete.unlink(missing_ok=True)
-    store.event("training", {"symbol": symbol, "message": "Promoted validated candidate" if eligible else "Candidate failed promotion gate; retained incumbent or research model", "metrics": metrics, "feedback": feedback})
+    store.event("training", {"symbol": symbol, "message": "Promoted validated candidate" if eligible else
+        "Candidate failed promotion gate; retained validated model" if incumbent else "Candidate failed promotion gate; stored as research model", "metrics": metrics, "feedback": feedback})
 
 
 def train_worker(config, symbols=None):

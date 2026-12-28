@@ -7,8 +7,9 @@ from .allocation import NAMES, bot_share
 from .engine import Engine
 from .scalper import ScalpEngine
 from .store import StrategyStore, utcnow
+from .trend import TrendEngine
 
-STRATEGIES = ("daily", "loop", "scalp")
+STRATEGIES = ("daily", "loop", "scalp", "trend")  # daily first: it records the shared account snapshot
 # Removed bots; positions they still own pass to the scalper, which closes them (they were all day trades).
 RETIRED = ("daytrade", "loop_day")
 
@@ -40,7 +41,8 @@ class PortfolioEngine:
         if moved:
             store.event("decision", {"symbol": ", ".join(moved), "action": "SELL", "risk_exit": True,
                                      "reason": "Position eines entfernten Tageshandels-Bots; der Scalper schließt sie"})
-        self.engines = [(ScalpEngine if cfg.scalp else Engine)(cfg, state) for cfg, state in strategy_contexts(config, store)]
+        kinds = {"scalp": ScalpEngine, "trend": TrendEngine}
+        self.engines = [kinds.get(cfg.trading_mode, Engine)(cfg, state) for cfg, state in strategy_contexts(config, store)]
         self.broker = self.engines[0].broker
         self.research_lock = threading.Lock()
         for engine in self.engines:
@@ -104,12 +106,12 @@ class PortfolioEngine:
     def cycle(self):
         if not self.config.configured:
             for engine in self.engines:
-                engine.cycle()
+                engine.store.set("engine", {"status": "setup", "message": "Add Alpaca credentials to .env", "at": utcnow()})
             self.store.set("portfolio_engine", {"status": "setup", "message": "Configure Alpaca", "at": utcnow()})
             return
-        reconciled = self.engines[0].executor.reconcile()
-        account, clock = self.broker.account(), self.broker.clock()
-        positions, orders = self.broker.positions(), self.broker.open_orders()
+        orders = self.broker.open_orders()
+        reconciled = self.engines[0].executor.reconcile(orders)
+        account, clock, positions = self.broker.account(), self.broker.clock(), self.broker.positions()
         snapshot = (account, clock, positions, orders, reconciled)
         sequence = self.engines[self.turn:] + self.engines[:self.turn]
         self.turn = (self.turn + 1) % len(self.engines)
@@ -131,7 +133,7 @@ class PortfolioEngine:
             # Name the failing bot and its error; the other bots keep running.
             "message": "Error in " + "; ".join(f"{NAMES.get(mode, mode)}: {message}" for mode, message in dict(failed).items())
                        + " (other bots keep running)" if failed else
-                       "Prediction-Bot, Trading-Loop and Scalper running together; shared account limits",
+                       "All bots running; each trades only with its weight",
             "at": utcnow()})
 
     def run(self):

@@ -11,7 +11,7 @@ from pathlib import Path
 
 ORDNER = Path(__file__).resolve().parent
 BOT_DB = Path(os.getenv("TRADING_BOT_DB", ORDNER.parent / "data" / "bot.sqlite3"))
-BOTS = {"daily", "daytrade", "loop"}
+BOTS = {"trend", "daily", "loop", "scalp", "daytrade", "loop_day"}  # auch frühere Bots
 AKTIE = re.compile(r"[A-Z][A-Z0-9.\-]{0,9}")
 
 

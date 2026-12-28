@@ -122,10 +122,11 @@ class PredictionExecutionTests(EngineFixture):
         self.assertIn("mapping changed", self.engine.daily.get(f"forecast:{TICKER}")["reason"])
 
     def test_each_book_has_a_separate_capital_share(self):
-        self.engine.config = replace(self.cfg, trading212_prediction_share=.2)
+        # The scalper's weight does not count here: it trades on Alpaca only.
+        self.store.set("allocation", {"weights": {"trend": 0, "daily": 20, "loop": 80, "scalp": 100}})
         self.engine.cycle(NOW)
         self.assertEqual(self.broker.submit.call_args.args[2], 1)
-        self.assertAlmostEqual(self.engine.strategy_share("loop"), .8)
+        self.assertAlmostEqual(self.engine.share("loop"), .8)
 
     def test_closed_european_exchange_never_creates_a_buy(self):
         self.broker.session_for.return_value["open"] = False

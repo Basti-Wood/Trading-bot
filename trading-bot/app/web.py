@@ -6,7 +6,7 @@ from flask import Flask, jsonify, request, send_from_directory
 from . import loop, readonly
 from .candles import day_chart, scalp_trades
 from . import sizing, streak
-from .allocation import BOTS, NAMES, allocation, bot_capital, bot_share, validate
+from .allocation import BOTS, NAMES, TRADING212_BOTS, allocation, bot_capital, bot_share, validate
 from .broker import Alpaca, BrokerError
 from .store import utcnow
 from .feedback import summary_key
@@ -18,6 +18,7 @@ from .decisions import position_context
 from .accounts import overview_state
 from .trading212_engine import context as trading212_context
 from .trading212 import mappings as trading212_mappings
+from .trend import ALPACA, INVEST
 
 MAX_LOOP_STRATEGIES = 10
 LOOP_BOTS = ("loop",)
@@ -30,7 +31,17 @@ def create_app(config, store, broker_factory=Alpaca):
     parallel = config.trading_mode == "both"
     secondary_cfg, secondary = trading212_context(config) if config.trading212_enabled else (None, None)
     secondary_daily_cfg, secondary_daily = trading212_context(config, "daily") if config.trading212_enabled else (None, None)
-    secondary_books = {"loop": secondary, "daily": secondary_daily} if secondary else {}
+    secondary_trend = trading212_context(config, "trend")[1] if config.trading212_enabled else None
+    secondary_books = {"trend": secondary_trend, "loop": secondary, "daily": secondary_daily} if secondary else {}
+
+    def secondary_share(strategy):
+        return bot_share(config, store, strategy, among=TRADING212_BOTS)
+
+    def trend_view(state, share, equity):
+        """One broker's Trend-Bot for the dashboard; the candles are served by /api/trend/chart."""
+        peak = state.get("equity_peak")
+        return {"rows": state.get("trend_rows", []), "entries_enabled": state.get("entries_enabled", False),
+                "halt": state.get("halt"), "share": share, "drawdown": 1 - equity / peak if peak and equity else None}
 
     def secondary_loop_tests(include_rows=False):
         available = {v["version"]: v for v in loop.catalogue(secondary_cfg)}
@@ -68,11 +79,12 @@ def create_app(config, store, broker_factory=Alpaca):
                 "entries_enabled": any(book.get("entries_enabled", False) for book in secondary_books.values()),
                 "regime": secondary.root.get("market_regime:trading212"),
                 "sizing": sizing.settings(config, store),
-                "cooldown": {mode: streak.status(config, book) for mode, book in secondary_books.items()},
-                "loop": {"entries_enabled": secondary.get("entries_enabled", False), "share": 1 - config.trading212_prediction_share,
+                "cooldown": {mode: streak.status(config, book) for mode, book in secondary_books.items() if mode != "trend"},
+                "trend": trend_view(secondary_trend, secondary_share("trend"), (secondary.get("account") or {}).get("equity")),
+                "loop": {"entries_enabled": secondary.get("entries_enabled", False), "share": secondary_share("loop"),
                          "ready_problem": secondary_resume_error("loop"), "tests": secondary_loop_tests()},
                 "prediction": {"entries_enabled": secondary_daily.get("entries_enabled", False),
-                    "share": config.trading212_prediction_share, "min_votes": config.trading212_min_votes,
+                    "share": secondary_share("daily"), "min_votes": config.trading212_min_votes,
                     "training": secondary_daily.get("training", {"status": "waiting for daily data"}),
                     "training_history": secondary_daily.history("training", 12),
                     "stocks": secondary_daily.get("stocks", []), "halt": secondary_daily.get("halt"),
@@ -89,7 +101,7 @@ def create_app(config, store, broker_factory=Alpaca):
                 "data_status": secondary.get("data_status", {"status": "waiting"}),
                 "loop_evaluation": secondary.get("loop_evaluation", {"status": "waiting"}),
                 "errors": secondary.get("data_errors", {}), "orders": secondary.orders(30),
-                "ready_problem": secondary_resume_error("daily"),
+                "ready_problem": secondary_resume_error(secondary_lead()),
                 "diagnosis": secondary_diagnosis()}
 
     def secondary_diagnosis():
@@ -104,68 +116,75 @@ def create_app(config, store, broker_factory=Alpaca):
              f"{account.get('mode', '')} · Kontowert {account.get('equity')} {account.get('currency', '')}" if fresh
              else (engine.get("message") if engine.get("status") in {"error", "setup", "blocked"} else None)
              or "noch keine aktuellen Kontodaten (Schlüssel, Berechtigungen und Demo/Live-Einstellung prüfen)")
-        mapped = mapping_state()
-        step("Werte aus der JSON-Datei", mapped["count"] > 0 and not mapped["error"],
-             mapped["error"] or f"{mapped['count']} Werte aus {mapped['file']}")
-        errors = secondary.get("data_errors") or {}
-        resolution = secondary.get("mapping_resolution", {})
-        missing = resolution.get("errors", {s: e for s, e in errors.items() if "metadata" in e or "exchange" in e.lower()})
-        unknown = secondary.get("unknown_exchanges") or []
-        step("Bei Trading 212 gefunden", not missing,
-             (f"{len(missing)} nicht gefunden, z. B. {next(iter(missing))}: {next(iter(missing.values()))}" if missing
-              else f"alle {mapped['count']} Werte gefunden") +
-             (f" · {len(resolution['aliases'])} veraltete Ticker eindeutig zugeordnet" if resolution.get("aliases") else "") +
-             (f" · unbekannte Nicht-US-Börsennamen: {', '.join(unknown[:6])}" if unknown else ""))
-        data = secondary.get("data_status") or {}
-        step("Tageskerzen geladen", data.get("status") == "ready",
-             f"{data.get('loaded', 0)}/{data.get('total', mapped['count'])} Werte, Status {data.get('status', 'wartet')}"
-             + (f" · {len(errors)} mit Fehler, z. B. {next(iter(errors))}: {next(iter(errors.values()))}" if errors else ""))
-        loop_rows = secondary.get("stocks") or []
-        versions = loop.active_versions(secondary)
-        green = sum(1 for r in loop_rows if (r.get("test") or {}).get("gruen"))
-        buys = [r["symbol"] for r in loop_rows if r.get("signal") == "BUY"]
-        tests = secondary_loop_tests()
-        failures = [t for t in tests if t["status"] == "error"]
-        completed = sum(t["tested"] for t in tests)
-        detail = f" · Fehler: {failures[0]['version']}: {failures[0]['error']}" if failures else ""
-        if not detail and completed:
-            detail = f" · {completed} Einzeltests berechnet; " + ("kein Einzeltest qualifiziert" if not green else "Einzeltests verfügbar")
-        elif not detail and versions:
-            detail = " · Einzeltests laufen oder warten noch auf Tageskerzen"
-        step("Trading-Loop", False if failures or not versions else True if green else None,
-             f"{len(versions)} aktive Version(en)" + (f", {green} Werte grün, Kaufsignal heute: {', '.join(buys) or 'keins'}" if versions
-             else " – im Bereich Trading-Loop eine Tageskerzen-Version mit SYMBOL = \"LISTE\" einschalten (z. B. grid_v1)") + detail)
-        daily_rows = secondary_daily.get("stocks") or []
-        symbols = [r["symbol"] for r in daily_rows]
-        trained = sum(1 for s in symbols if secondary_daily.get(f"model:{s}"))
-        eligible = sum(1 for s in symbols if (secondary_daily.get(f"model:{s}") or {}).get("eligible"))
-        pbuys = [r["symbol"] for r in daily_rows if r.get("signal") == "BUY"]
-        rejections = []
-        for symbol in symbols:
-            validation = (secondary_daily.get(f"model:{symbol}") or {}).get("validation") or {}
-            rejections.extend(validation.get("reasons", []))
-        training = secondary_daily.get("training") or {}
-        failed_training = training.get("status") in {"failed", "worker failed", "resource limit reached", "partial failure"}
-        research = config.trading212_research_trades and config.trading212_paper
-        rule = ("auf dem Demokonto dürfen auch ungeprüfte Modelle bei Mehrheit kaufen (Forschungs-Trades)" if research
-                else "nur diese dürfen kaufen")
-        step("Prognose-Modelle", False if failed_training else True if eligible or (research and trained) else None,
-             f"{trained}/{len(symbols)} trainiert, {eligible} bestehen die Prüfung ({rule}), Kaufsignal heute: {', '.join(pbuys) or 'keins'}"
-             + (f" · Training: {training['status']}: {training.get('message') or next(iter(training.get('errors', {}).values()), '')}" if failed_training else "")
-             + (" · " + "; ".join(list(dict.fromkeys(rejections))[:3]) if rejections else
-                " · Prüfdetails erscheinen nach dem nächsten Training" if trained and not eligible else ""))
-        step("Einstiege eingeschaltet", secondary.get("entries_enabled", False) or secondary_daily.get("entries_enabled", False),
-             f"Trading-Loop {'an' if secondary.get('entries_enabled', False) else 'aus'}, Prognosen {'an' if secondary_daily.get('entries_enabled', False) else 'aus'}")
-        reasons = [r.get("reason") or "" for r in [*loop_rows, *daily_rows] if r.get("signal") == "BUY"]
-        closed = any("closed" in r for r in reasons)
-        step("Börse geöffnet (Mo–Fr ca. 09:05–17:00 Uhr deutscher Zeit)", None if not reasons else not closed,
-             "kein Kaufsignal, das gerade warten müsste" if not reasons else ("Kaufsignal wartet auf die Börsenöffnung" if closed
-             else "; ".join(dict.fromkeys(r[:120] for r in reasons))[:300]))
+        weighted = {mode for mode in secondary_books if secondary_share(mode) > 0}
+        if "trend" in weighted:
+            rows = secondary_trend.get("trend_rows") or []
+            step("Trend-Bot", all(r.get("up") is not None for r in rows) if rows else None,
+                 " · ".join(f"{r['index']}: {r['reason']}" for r in rows) or "wartet auf die ersten Tageskerzen")
+        if weighted & {"loop", "daily"}:
+            mapped = mapping_state()
+            step("Werte aus der JSON-Datei", mapped["count"] > 0 and not mapped["error"],
+                 mapped["error"] or f"{mapped['count']} Werte aus {mapped['file']}")
+            errors = secondary.get("data_errors") or {}
+            resolution = secondary.get("mapping_resolution", {})
+            missing = resolution.get("errors", {s: e for s, e in errors.items() if "metadata" in e or "exchange" in e.lower()})
+            unknown = secondary.get("unknown_exchanges") or []
+            step("Bei Trading 212 gefunden", not missing,
+                 (f"{len(missing)} nicht gefunden, z. B. {next(iter(missing))}: {next(iter(missing.values()))}" if missing
+                  else f"alle {mapped['count']} Werte gefunden") +
+                 (f" · {len(resolution['aliases'])} veraltete Ticker eindeutig zugeordnet" if resolution.get("aliases") else "") +
+                 (f" · unbekannte Nicht-US-Börsennamen: {', '.join(unknown[:6])}" if unknown else ""))
+            data = secondary.get("data_status") or {}
+            step("Tageskerzen geladen", data.get("status") == "ready",
+                 f"{data.get('loaded', 0)}/{data.get('total', mapped['count'])} Werte, Status {data.get('status', 'wartet')}"
+                 + (f" · {len(errors)} mit Fehler, z. B. {next(iter(errors))}: {next(iter(errors.values()))}" if errors else ""))
+        loop_rows, daily_rows = secondary.get("stocks") or [], secondary_daily.get("stocks") or []
+        if "loop" in weighted:
+            versions = loop.active_versions(secondary)
+            green = sum(1 for r in loop_rows if (r.get("test") or {}).get("gruen"))
+            buys = [r["symbol"] for r in loop_rows if r.get("signal") == "BUY"]
+            tests = secondary_loop_tests()
+            failures = [t for t in tests if t["status"] == "error"]
+            completed = sum(t["tested"] for t in tests)
+            detail = f" · Fehler: {failures[0]['version']}: {failures[0]['error']}" if failures else ""
+            if not detail and completed:
+                detail = f" · {completed} Einzeltests berechnet; " + ("kein Einzeltest qualifiziert" if not green else "Einzeltests verfügbar")
+            elif not detail and versions:
+                detail = " · Einzeltests laufen oder warten noch auf Tageskerzen"
+            step("Trading-Loop", False if failures or not versions else True if green else None,
+                 f"{len(versions)} aktive Version(en)" + (f", {green} Werte grün, Kaufsignal heute: {', '.join(buys) or 'keins'}" if versions
+                 else " – im Bereich Trading-Loop eine Tageskerzen-Version mit SYMBOL = \"LISTE\" einschalten (z. B. grid_v1)") + detail)
+        if "daily" in weighted:
+            symbols = [r["symbol"] for r in daily_rows]
+            models = [secondary_daily.get(f"model:{s}") for s in symbols]
+            trained, eligible = sum(1 for m in models if m), sum(1 for m in models if (m or {}).get("eligible"))
+            pbuys = [r["symbol"] for r in daily_rows if r.get("signal") == "BUY"]
+            rejections = [reason for m in models for reason in ((m or {}).get("validation") or {}).get("reasons", [])]
+            training = secondary_daily.get("training") or {}
+            failed_training = training.get("status") in {"failed", "worker failed", "resource limit reached", "partial failure"}
+            research = config.trading212_research_trades and config.trading212_paper
+            rule = ("auf dem Demokonto dürfen auch ungeprüfte Modelle bei Mehrheit kaufen (Forschungs-Trades)" if research
+                    else "nur diese dürfen kaufen")
+            step("Prognose-Modelle", False if failed_training else True if eligible or (research and trained) else None,
+                 f"{trained}/{len(symbols)} trainiert, {eligible} bestehen die Prüfung ({rule}), Kaufsignal heute: {', '.join(pbuys) or 'keins'}"
+                 + (f" · Training: {training['status']}: {training.get('message') or next(iter(training.get('errors', {}).values()), '')}" if failed_training else "")
+                 + (" · " + "; ".join(list(dict.fromkeys(rejections))[:3]) if rejections else
+                    " · Prüfdetails erscheinen nach dem nächsten Training" if trained and not eligible else ""))
+        active = {mode: secondary_books[mode].get("entries_enabled", False) for mode in secondary_books if mode in weighted}
+        step("Einstiege eingeschaltet", any(active.values()),
+             ", ".join(f"{NAMES[mode]} {'an' if on else 'aus'}" for mode, on in active.items()) or "alle Bots haben Gewichtung 0")
+        if weighted & {"loop", "daily"}:
+            reasons = [r.get("reason") or "" for r in [*loop_rows, *daily_rows]
+                       if r.get("signal") == "BUY" and r.get("strategy", "loop") in weighted]
+            closed = any("closed" in r for r in reasons)
+            step("Börse geöffnet (Mo–Fr ca. 09:05–17:00 Uhr deutscher Zeit)", None if not reasons else not closed,
+                 "kein Kaufsignal, das gerade warten müsste" if not reasons else ("Kaufsignal wartet auf die Börsenöffnung" if closed
+                 else "; ".join(dict.fromkeys(r[:120] for r in reasons))[:300]))
         orders = secondary.orders(5)
         last = orders[0] if orders else None
         step("Orders", last.get("status") not in {"rejected", "unknown"} if last else None,
-             f"letzte: {last.get('side')} {last.get('qty')} {last.get('symbol')} · {last.get('status')}" + (f" · {last.get('error')}" if last.get("error") else "")
-             if last else "noch keine Order gesendet")
+             f"letzte: {'Stop-Loss für' if last.get('type') == 'stop' else last.get('side')} {last.get('qty')} {last.get('symbol')}"
+             f" · {last.get('status')}" + (f" · {last.get('error')}" if last.get("error") else "") if last else "noch keine Order gesendet")
         return steps
 
     def loop_bots():
@@ -330,6 +349,15 @@ def create_app(config, store, broker_factory=Alpaca):
         state.set(f"scalp_chart:{symbol}", data)
         return jsonify(data)
 
+    @app.get("/api/trend/chart/<broker>/<index>")
+    def trend_chart(broker, index):
+        """Daily candles and 200-day average behind one Trend-Bot signal."""
+        state = secondary_trend if broker == "trading212" else contexts["trend"][1] if broker == "alpaca" and "trend" in contexts else None
+        if state is None or index not in ALPACA:
+            return jsonify(error="Unknown Trend-Bot chart"), 404
+        data = (state.get("signals") or {}).get(index) or {}
+        return jsonify({**data, "index": index, "broker": broker, "currency": "EUR" if broker == "trading212" else "USD"})
+
     @app.get("/api/readonly/openapi.json")
     def readonly_schema():
         return jsonify(readonly.openapi(config))
@@ -472,11 +500,15 @@ def create_app(config, store, broker_factory=Alpaca):
                          "entries_enabled": st.get("entries_enabled", False),
                          "capital_fraction": bot_share(c, store), "weight": allocation(config, store)["weights"].get(c.trading_mode) if parallel else None,
                          "capital_ceiling": (budget if parallel else c.sizing_capital(equity)) * bot_share(c, store),
-                         "gross_ceiling": (budget if parallel else c.sizing_capital(equity)) * bot_share(c, store) * sizing.settings(c, store)["gross_fraction"],
+                         "gross_ceiling": (budget if parallel else c.sizing_capital(equity)) * bot_share(c, store)
+                         * (INVEST if c.trend else sizing.settings(c, store)["gross_fraction"]),
                          "cooldown": streak.status(c, st),
-                         "halt": st.get("halt") if c.loop else None,
+                         "halt": st.get("halt") if c.loop or c.trend else None,
                          "engine": st.get("engine", {"status": "starting"}),
-                         "training": st.get("training", {"status": "waiting"})} for c, st in contexts.values()],
+                         "training": st.get("training", {"status": "waiting"})}
+                        for c, st in sorted(contexts.values(), key=lambda pair: BOTS.index(pair[0].trading_mode))],
+            trend=({"alpaca": trend_view(contexts["trend"][1], bot_share(contexts["trend"][0], store), equity),
+                    "stop_loss": config.trend_stop_loss, "max_drawdown": config.trend_max_drawdown} if "trend" in contexts else None),
             any_entries_enabled=any(st.get("entries_enabled", False) for _, st in contexts.values()) or any(book.get("entries_enabled", False) for book in secondary_books.values()),
             allocation={**allocation(config, store), "budget": budget, "gross_fraction": sizing.settings(config, store)["gross_fraction"],
                         "position_fraction": sizing.settings(config, store)["position_fraction"]} if parallel else None,
@@ -540,16 +572,16 @@ def create_app(config, store, broker_factory=Alpaca):
             if primary_error:
                 targets = []
                 warning = primary_error + "; Alpaca remains paused. Trading 212 runs independently."
-            if selected in LOOP_BOTS and contexts[selected][1].get("halt"):
-                return jsonify(error="Drawdown-Stopp aus risiko.py aktiv. Erst im Trading-Loop den Höchststand zurücksetzen."), 409
+            if selected in {"loop", "trend"} and contexts[selected][1].get("halt"):
+                return jsonify(error=f"Drawdown-Stopp aktiv. Erst beim {NAMES[selected]} den Höchststand zurücksetzen."), 409
             for cfg, state in targets:
-                # A drawdown-halted trading-loop stays paused when enabling all bots.
-                if not (cfg.loop and state.get("halt")):
+                # A drawdown-halted bot stays paused when enabling all bots.
+                if not ((cfg.loop or cfg.trend) and state.get("halt")):
                     state.set("entries_enabled", True)
             if selected == "all" and secondary:
                 # Trading 212 is a separate book: if it is not ready it stays paused, but it never
                 # keeps the Alpaca bots from starting.
-                blocker, missing = secondary_blocker(), secondary_resume_error("daily")
+                blocker, missing = secondary_blocker(), secondary_resume_error(secondary_lead())
                 if blocker:
                     warning = f"Alpaca bots enabled. Trading 212 stays paused: {blocker}"
                 else:
@@ -559,6 +591,9 @@ def create_app(config, store, broker_factory=Alpaca):
                             book.set("entries_enabled", True)
                     if missing:
                         warning = (warning + " " if warning else "") + f"Trading 212 entries enabled, but cannot buy yet: {missing}"
+        elif action == "reset_peak" and selected == "trend":
+            for key, value in (("entries_enabled", False), ("halt", None), ("equity_peak", None)):
+                contexts["trend"][1].set(key, value)
         elif action == "train":
             if not config.configured and not (selected == "all" and config.trading212_configured):
                 return jsonify(error="Configure a broker/data connection for training"), 409
@@ -585,6 +620,10 @@ def create_app(config, store, broker_factory=Alpaca):
             return "Trading 212 drawdown stop is active; reset its peak first"
         return None
 
+    def secondary_lead():
+        """The Trading 212 strategy with the largest weight: what it still needs is what matters first."""
+        return max(TRADING212_BOTS, key=secondary_share)
+
     def secondary_resume_error(strategy="loop"):
         """First thing still missing before Trading 212 can buy; switching on is still allowed unless it is a blocker.
         The engine checks data, mappings and connection again before every single order."""
@@ -593,10 +632,10 @@ def create_app(config, store, broker_factory=Alpaca):
             return blocker
         if config.trading212_data_source == "twelvedata" and not config.twelvedata_key:
             return "set TWELVEDATA_API_KEY in .env, or TRADING212_DATA_SOURCE=yahoo for free European data, and restart"
-        mapped = mapping_state()
+        mapped = mapping_state() if strategy != "trend" else {"error": None, "count": 0}  # its funds are built in
         if mapped["error"]:
             return f"fix {mapped['file']}: {mapped['error']}"
-        if not mapped["count"]:
+        if strategy != "trend" and not mapped["count"]:
             return f"map at least one listing in {mapped['file']} (see docs/trading212.md)"
         if strategy == "loop" and not loop.risk_rules(config)["ok"]:
             return "trading-loop risk rules in risiko.py are incomplete"
@@ -612,7 +651,7 @@ def create_app(config, store, broker_factory=Alpaca):
             return "no fresh Trading 212 account connection yet" + (f" ({detail})" if detail else "; wait a minute")
         if engine.get("status") != "running":
             return "resolve the Trading 212 engine or order reconciliation error first"
-        errors = secondary.get("data_errors", {})
+        errors = secondary.get("data_errors", {}) if strategy != "trend" else {}
         if errors and len(errors) >= mapped["count"]:
             symbol = next(iter(errors))
             return f"daily data is blocked: {symbol}: {errors[symbol]}"
@@ -636,7 +675,7 @@ def create_app(config, store, broker_factory=Alpaca):
         body = request.get_json(silent=True)
         action = body.get("action") if isinstance(body, dict) else None
         strategy = body.get("strategy", "all") if isinstance(body, dict) else None
-        if strategy not in {"all", "daily", "loop"}:
+        if strategy not in {"all", *secondary_books}:
             return jsonify(error="Unknown Trading 212 strategy"), 400
         targets = list(secondary_books.values()) if strategy == "all" else [secondary_books[strategy]]
         if action == "pause":
@@ -649,7 +688,7 @@ def create_app(config, store, broker_factory=Alpaca):
             for book in targets:
                 if not book.get("halt"):
                     book.set("entries_enabled", True)
-            missing = secondary_resume_error("daily" if strategy == "all" else strategy)
+            missing = secondary_resume_error(secondary_lead() if strategy == "all" else strategy)
             if missing:
                 store.event("control", {"broker": "trading212", "action": action})
                 return jsonify(ok=True, warning=f"Trading 212 enabled, but it cannot buy yet: {missing}")
@@ -687,6 +726,8 @@ def create_app(config, store, broker_factory=Alpaca):
             prediction={**{k: v for k, v in state["prediction"].items() if k != "halt"},
                         "halt": bool(state["prediction"].get("halt"))},
             loop={**state["loop"], "tests": secondary_loop_tests(include_rows=True)},
+            trend={"entries_enabled": state["trend"]["entries_enabled"], "halt": bool(state["trend"]["halt"]),
+                   "rows": [{k: v for k, v in row.items() if k not in {"slot", "value"}} for row in state["trend"]["rows"]]},
             active_versions=list(loop.active_versions(secondary)),
             loop_errors={v: secondary.get(f"loop_error:{v}") for v in loop.active_versions(secondary)
                          if secondary.get(f"loop_error:{v}")},
@@ -712,9 +753,10 @@ def create_app(config, store, broker_factory=Alpaca):
             cleaned = validate(body)
         except ValueError as exc:
             return jsonify(error=str(exc)), 400
-        previous = (store.get("allocation") or {}).get("sizing")
-        if previous and "sizing" not in cleaned:
-            cleaned["sizing"] = previous  # An older dashboard without sizing fields keeps the saved values.
+        previous = store.get("allocation") or {}
+        for key in ("sizing", "trend_filter"):
+            if key in previous and key not in body:
+                cleaned[key] = previous[key]  # An older dashboard without these fields keeps the saved values.
         store.set("allocation", {**cleaned, "at": utcnow()})
         store.event("control", {"action": "allocation", **cleaned})
         return jsonify(ok=True, allocation=allocation(config, store))

@@ -5,11 +5,14 @@ import time
 import pandas as pd
 from .allocation import BOTS
 from .store import utcnow
+from .trend import ALPACA
 
 
 def active_symbols(config, store):
     if config.scalp:
         return list(config.scalp_symbols)
+    if config.trend:
+        return [funds[0] for funds in ALPACA.values()]
     if config.loop:
         # Fixed symbols of activated versions, or the other bots' list plus the user's holdings for "LISTE" versions.
         from .loop import active_versions, version_symbols

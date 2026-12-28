@@ -11,9 +11,11 @@ This upgrade borrows four ideas from [claude-trading-skills](https://github.com/
 
 Green or red is unchanged: `urteil()` in `stresstest.py` and the values in `risiko.py` still decide. The new numbers only change **how much** is bought, and whether a buy happens at all when the strategy's own trades lose on average.
 
+**These limits do not apply to the Trend-Bot.** It invests its whole share in index funds and has its own, wider limits, listed in [trend-bot.md](trend-bot.md#different-risk-limits).
+
 ## How much one buy may spend
 
-Everything is a percentage of the **bot's share** of the money: account value × bot budget (%) × the bot's weight. Trading 212 uses its own account, split between prediction models and loop by `TRADING212_PREDICTION_SHARE`. The dashboard (*Budget & Gewichtung*) sets the four percentages without a restart; they apply to Alpaca and Trading 212 alike.
+Everything is a percentage of the **bot's share** of the money: account value × bot budget (%) × the bot's weight. Trading 212 uses its own account, split by the same weights (without the Scalper, which trades on Alpaca only). The dashboard (*Budget & Gewichtung*) sets the four percentages without a restart; they apply to Alpaca and Trading 212 alike.
 
 | Limit | Default | Meaning |
 |---|---|---|

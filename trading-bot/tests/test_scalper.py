@@ -76,7 +76,7 @@ class EngineTests(TempCase):
     def setUp(self):
         super().setUp()
         self.cfg = replace(self.cfg, trading_mode="scalp", coordinated=True, scalp_symbols=("AAA",))
-        self.store.set("allocation", {"capital_fraction": 1, "capital_cap": 0, "weights": {"scalp": 100}})
+        self.store.set("allocation", {"capital_fraction": 1, "capital_cap": 0, "weights": {"trend": 0, "scalp": 100}})
         self.broker = Mock(base="paper")
         self.broker.account.return_value = {"status": "ACTIVE", "equity": "10000", "last_equity": "10000",
                                             "cash": "10000", "buying_power": "10000"}

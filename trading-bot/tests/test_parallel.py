@@ -21,9 +21,9 @@ class ParallelTests(TempCase):
     def setUp(self):
         super().setUp()
         self.cfg = replace(self.cfg, trading_mode='both', symbols=('AAA', 'BBB', 'CCC'), scalp_symbols=('BBB', 'CCC'))
-        self.store.set('allocation', {'capital_fraction': 1, 'capital_cap': 0, 'weights': {'daily': 50, 'scalp': 50}})
+        self.store.set('allocation', {'capital_fraction': 1, 'capital_cap': 0, 'weights': {'trend': 0, 'daily': 50, 'scalp': 50}})
         self.portfolio = PortfolioEngine(self.cfg, self.store)
-        self.daily, self.loop, self.scalp = self.portfolio.engines
+        self.daily, self.loop, self.scalp, self.trend = self.portfolio.engines
         self.broker = Mock(base='paper')
         self.broker.account.return_value = {'status': 'ACTIVE', 'equity': '10000', 'last_equity': '10000',
             'cash': '10000', 'buying_power': '10000'}
@@ -41,7 +41,7 @@ class ParallelTests(TempCase):
             engine.store.set('entries_enabled', True)
         for engine in (self.daily, self.loop):
             engine.scan_tick = engine.forecast_tick = engine.research_tick = Mock()
-        self.scalp.train_tick = self.scalp.data_tick = Mock()
+        self.scalp.train_tick = self.scalp.data_tick = self.trend.data_tick = Mock()
 
     def signal(self, symbol, action='BUY'):
         at = '2026-10-14T04:00:00Z'
@@ -232,7 +232,7 @@ class ParallelTests(TempCase):
         client = create_app(self.cfg, self.store).test_client()
         daily = client.get('/api/state?strategy=daily').get_json()
         self.assertEqual(daily['portfolio_mode'], 'both')
-        self.assertEqual([s['id'] for s in daily['strategies']], ['daily', 'loop', 'scalp'])
+        self.assertEqual([s['id'] for s in daily['strategies']], ['trend', 'daily', 'loop', 'scalp'])
         self.assertEqual(daily['symbols'][0]['forecast']['horizon'], 'daily')
         self.assertEqual({p['strategy'] for p in daily['account']['positions']}, {'daily', 'scalp'})
         self.assertEqual([r['symbol'] for r in daily['scalper']['rows']], ['BBB', 'CCC'])
@@ -253,7 +253,7 @@ class UpgradeTests(TempCase):
         self.store.set('model:SPY', {'version': 'existing-daily'})
         self.store.reserve_order('ensemble-legacy', {'symbol': 'SPY', 'side': 'buy', 'status': 'filled'})
         portfolio = PortfolioEngine(replace(self.cfg, trading_mode='both'), self.store)
-        daily, loop, scalp = portfolio.engines
+        daily, loop, scalp, trend = portfolio.engines
         self.assertTrue(daily.store.get('owned:SPY'))
         self.assertFalse(scalp.store.get('owned:SPY'))
         self.assertEqual(daily.store.get('model:SPY')['version'], 'existing-daily')

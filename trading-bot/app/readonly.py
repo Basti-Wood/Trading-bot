@@ -60,6 +60,15 @@ def loop_view(cfg, state, symbol):
             if test else None}
 
 
+def trend_rows(state):
+    return [{**{k: r.get(k) for k in ("index", "fund", "since", "close", "average", "distance", "buy_above", "sell_below", "held", "action")},
+             "above_average": r.get("up"), "reason_text": clip(r.get("reason"))} for r in state.get("trend_rows", [])]
+
+
+def trend_row(state, symbol):
+    return next((r for r in trend_rows(state) if symbol == r["fund"] or symbol in (r["held"] or [])), None)
+
+
 def positions(store):
     account = store.get("account") or {}
     return [{"symbol": p["symbol"], "qty": p.get("qty"), "market_value": p.get("market_value"),
@@ -82,8 +91,9 @@ def trading212(secondary, now=None):
     if secondary is None:
         return {"enabled": False}
     account = secondary.get("account") or {}
-    daily = StrategyStore(secondary.root, "daily")
+    daily, trend = StrategyStore(secondary.root, "daily"), StrategyStore(secondary.root, "trend")
     return {"enabled": True, "entries_enabled": secondary.get("entries_enabled", False), "halt": secondary.get("halt"),
+            "trend": {"entries_enabled": trend.get("entries_enabled", False), "halt": trend.get("halt"), "decisions": trend_rows(trend)},
             "prediction": {"entries_enabled": daily.get("entries_enabled", False), "halt": daily.get("halt"),
                 "training": clip((daily.get("training") or {}).get("status"), 60),
                 "decisions": [{"symbol": row["symbol"], "action": row.get("action"),
@@ -116,7 +126,9 @@ def summary(config, store, contexts, now=None, secondary=None, money=None):
             # The loops evaluate their versions' stocks, which may differ from the scanner list.
             symbols = [s for record in loop.active_versions(state).values() for s in loop.version_symbols(cfg, state, record)]
         rows = []
-        if cfg.scalp:
+        if cfg.trend:
+            symbols, rows = [], trend_rows(state)
+        elif cfg.scalp:
             symbols = []  # The scalper's own per-stock rows below; it makes no daily forecasts.
             rows = [{"symbol": r["symbol"], "action": r.get("action"), "reason_text": clip(r.get("reason")),
                      "probability_take_profit_first": r.get("probability"),
@@ -150,6 +162,10 @@ def summary(config, store, contexts, now=None, secondary=None, money=None):
 def stock(config, store, contexts, symbol, secondary=None):
     views = {}
     for cfg, state in contexts.values():
+        if cfg.trend:
+            if row := trend_row(state, symbol):
+                views["trend"] = row
+            continue
         forecast = state.get(f"forecast:{symbol}")
         view = {"decision": decision(forecast)}
         if cfg.loop:
@@ -174,6 +190,8 @@ def stock(config, store, contexts, symbol, secondary=None):
         forecast = daily.get(f"forecast:{symbol}")
         if forecast:
             views.setdefault("trading212", {})["prediction"] = {"decision": decision(forecast), "models": models(forecast)}
+        if row := trend_row(StrategyStore(secondary.root, "trend"), symbol):
+            views.setdefault("trading212", {})["trend"] = row
     held = next((p for p in positions(store) if p["symbol"] == symbol), None)
     if held is None and secondary is not None:
         held = next(({**p, "owner": "trading212"} for p in (secondary.get("account") or {}).get("positions", [])
