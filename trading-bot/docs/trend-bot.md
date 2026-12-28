@@ -34,7 +34,7 @@ The Trading 212 funds are found by ISIN, exchange and currency in your account's
 
 ## Why this rule
 
-**Where Trading 212's gain came from.** The three prediction models were replayed on both stock lists with the bots' own rules (2019 to December 2026, monthly retraining, costs included).
+**Where Trading 212's gain came from.** The three prediction models of that time were replayed on both stock lists with the bots' own rules (2019 to December 2026, monthly retraining, costs included).
 
 | | Trading 212 list | Alpaca scanner list |
 |---|---|---|
@@ -47,7 +47,7 @@ The Trading 212 funds are found by ISIN, exchange and currency in your account's
 
 The models had no forecasting skill on either list. What differed was the list: Trading 212 traded 20 large European companies and index funds, which held up. Alpaca traded the day's most volatile movers, which fell. The rest was luck. This Trading 212 setup made 1 % or more in 44 % of all eight-week windows since 2019, and lost money in 32 % of them.
 
-So there was no prediction skill to copy to Alpaca. The lesson is to hold broad, solid things and stay out of the daily movers, and that is what both accounts do now.
+So there was no prediction skill to copy to Alpaca. The lesson is to hold broad, solid things and stay out of the daily movers, and that is what both accounts do now. (The Prediction-Bot has had a new model since then, see [prediction-models.md](prediction-models.md).)
 
 **What else was tested.** All eight Trading-Loop versions stayed far behind holding, and the Scalper lost money on real one-minute data. None of the tested ways to pick S&P 500 stocks (momentum, low volatility, size, equal weight; membership as of each date) beat the two index funds in both test periods, although that test flatters stock picking because many delisted companies are missing.
 
@@ -89,8 +89,8 @@ The Trend-Bot does not use the limits in [sizing-and-risk.md](sizing-and-risk.md
 |---|---|---|
 | Invested at most | 98 % of its share | 30 % |
 | Per position | 49 % | 10 % |
-| Stop | 20 % | 5 %, or `risiko.py` |
-| Account drawdown that stops the bot | 30 % | Trading-Loop 10 %, predictions on Trading 212 15 %, others none |
+| Stop | 20 % | Prediction-Bot 15 %, Trading-Loop `risiko.py`, Scalper at most 5 % |
+| Account drawdown that stops the bot | 30 % | Trading-Loop 10 %, Prediction-Bot on Trading 212 15 %, others none |
 | 2 % loss of the account in one day | No purchases that day | Sells and pauses |
 | Weak market, losing streak | No extra rule | Buys less, pauses 24 h |
 

@@ -1,9 +1,10 @@
-"""Bounded, batched discovery; expensive forecasts run only on the shortlist."""
+"""Bounded, batched discovery; the bots work only on the shortlist."""
 import math
 import re
 import time
 import pandas as pd
 from .allocation import BOTS
+from .forecast import STOCKS
 from .store import utcnow
 from .trend import ALPACA
 
@@ -20,7 +21,8 @@ def active_symbols(config, store):
                                   for s in version_symbols(config, store, record)))
     if config.universe_mode == "watchlist":
         return list(config.symbols)
-    return store.get("universe", {}).get("symbols", [])
+    # The scanner's list for the Prediction-Bot: only stocks like those its model learned from.
+    return [row["symbol"] for row in store.get("universe", {}).get("candidates", []) if row["symbol"] in STOCKS]
 
 
 def watched_symbols(config, store, positions=()):
@@ -90,17 +92,18 @@ def scan(config, store, broker, stop):
             failures += 1
         store.set("scan_status", {"status": "scanning", "checked": min(offset + 100, len(symbols)),
                                   "total": len(symbols), "at": utcnow()})
-        # Leave capacity for prices, orders, training and news on shared API limits.
+        # Leave capacity for prices, orders and news on shared API limits.
         if stop.wait(1):
             return
     ranked.sort(key=lambda row: (-row["score"], row["symbol"]))
-    selected = ranked[:config.scan_candidates]
     # Fail closed: retain the visible previous selection but block its new entries.
     if failures or not covered:
         store.set("scan_status", {"status": "unavailable", "message": "Incomplete scan; new market-universe entries paused",
                                   "failed_batches": failures, "at": utcnow()})
         return
-    store.set("universe", {"symbols": [row["symbol"] for row in selected], "candidates": selected,
+    # "symbols" are the most active of all stocks, for the Trading-Loop's list; "candidates" those of the Prediction-Bot.
+    store.set("universe", {"symbols": [row["symbol"] for row in ranked[:config.scan_candidates]],
+                           "candidates": [row for row in ranked if row["symbol"] in STOCKS][:config.scan_candidates],
                            "total_assets": len(symbols), "covered": covered, "qualified": len(ranked),
                            "feed": config.feed, "at": utcnow(), "scanned_at": time.time()})
     store.set("scan_status", {"status": "ready", "at": utcnow()})

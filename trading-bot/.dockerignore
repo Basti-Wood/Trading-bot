@@ -4,5 +4,7 @@ data
 __pycache__
 *.pyc
 tests
+# Price files of tools/train_forecast.py.
+candles
 # Mounted read-only by docker-compose; keeps its keys, venv and price cache out of the image.
 trading-loop

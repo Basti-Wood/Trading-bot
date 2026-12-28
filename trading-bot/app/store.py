@@ -1,4 +1,4 @@
-"""Small durable journal shared by the dashboard, engine and isolated trainer."""
+"""Small durable journal shared by the dashboard and the engines."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
@@ -19,16 +19,6 @@ class Store:
                 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY, kind TEXT, at TEXT, body TEXT);
                 CREATE TABLE IF NOT EXISTS orders (client_id TEXT PRIMARY KEY, at TEXT, body TEXT);
-                CREATE TABLE IF NOT EXISTS experience (
-                    id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, feed TEXT NOT NULL,
-                    feature_schema INTEGER NOT NULL, bar_at TEXT NOT NULL,
-                    captured_at TEXT NOT NULL, model_version TEXT NOT NULL,
-                    features TEXT NOT NULL, predictions TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'pending', outcome TEXT, resolved_at TEXT,
-                    UNIQUE(symbol, feed, feature_schema, bar_at)
-                );
-                CREATE INDEX IF NOT EXISTS experience_status
-                    ON experience(symbol, feed, feature_schema, status, bar_at);
             """)
 
     @contextmanager
@@ -135,46 +125,6 @@ class Store:
         with self.db() as db:
             rows = db.execute("SELECT client_id,at,body FROM orders WHERE json_extract(body,'$.symbol')=? AND json_extract(body,'$.session')=? AND json_extract(body,'$.side')='buy' ORDER BY at", (symbol, session)).fetchall()
         return [{"client_id": cid, "at": at, **json.loads(body)} for cid, at, body in rows]
-
-    def capture_experience(self, record):
-        """Keep the first prediction per completed bar, including across restarts."""
-        with self.db() as db:
-            result = db.execute("""INSERT OR IGNORE INTO experience
-                (symbol,feed,feature_schema,bar_at,captured_at,model_version,features,predictions)
-                VALUES (?,?,?,?,?,?,?,?)""", (
-                record["symbol"], record["feed"], record["feature_schema"], record["bar_at"],
-                record["captured_at"], record["model_version"],
-                json.dumps(record["features"], allow_nan=False), json.dumps(record["predictions"], allow_nan=False)))
-            # Bounded replay data, separate from the rotating decision journal.
-            db.execute("""DELETE FROM experience WHERE symbol=? AND feed=? AND feature_schema=?
-                AND id NOT IN (SELECT id FROM experience WHERE symbol=? AND feed=? AND feature_schema=?
-                               ORDER BY bar_at DESC LIMIT 2000)""", (record["symbol"], record["feed"], record["feature_schema"]) * 2)
-        return result.rowcount == 1
-
-    def experience(self, symbol, feed, feature_schema, status=None):
-        query = "SELECT * FROM experience WHERE symbol=? AND feed=? AND feature_schema=?"
-        params = [symbol, feed, feature_schema]
-        if status:
-            query += " AND status=?"
-            params.append(status)
-        with self.db() as db:
-            db.row_factory = sqlite3.Row
-            rows = db.execute(query + " ORDER BY bar_at DESC LIMIT 2000", params).fetchall()
-        results = []
-        for row in rows:
-            item = dict(row)
-            for field in ("features", "predictions", "outcome"):
-                item[field] = json.loads(item[field]) if item[field] else None
-            results.append(item)
-        return results
-
-    def resolve_experience(self, record_id, status, outcome):
-        if status not in {"resolved", "excluded"}:
-            raise ValueError("Invalid experience outcome status")
-        with self.db() as db:
-            result = db.execute("""UPDATE experience SET status=?,outcome=?,resolved_at=?
-                WHERE id=? AND status='pending'""", (status, json.dumps(outcome, allow_nan=False), utcnow(), record_id))
-        return result.rowcount == 1
 
 
 class StrategyStore:

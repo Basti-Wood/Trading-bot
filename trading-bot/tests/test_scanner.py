@@ -1,7 +1,7 @@
 """Market scanner and broker quotes."""
 from dataclasses import replace
 import time
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import unittest
 
 import pandas as pd
@@ -34,12 +34,17 @@ class UniverseTests(TempCase):
         broker.snapshots.side_effect = lambda batch: {s: self.snapshot(price=100+int(s[1:])/100) for s in batch}
         stop = Mock()
         stop.is_set.return_value = stop.wait.return_value = False
+        known = patch('app.universe.STOCKS', {'S3', 'S7'})
+        known.start()
+        self.addCleanup(known.stop)
         scan(cfg, self.store, broker, stop)
         state = self.store.get('universe')
         self.assertEqual([len(c.args[0]) for c in broker.snapshots.call_args_list], [100, 100, 5])
         self.assertEqual(state['total_assets'], 205)
         self.assertEqual(state['covered'], 205)
-        self.assertEqual(len(active_symbols(cfg, self.store)), 4)
+        # The Trading-Loop's list holds the most active of all stocks, the Prediction-Bot's only those its model knows.
+        self.assertEqual(state['symbols'], ['S204', 'S203', 'S202', 'S201'])
+        self.assertEqual(active_symbols(cfg, self.store), ['S7', 'S3'])
         self.assertTrue(entries_ready(cfg, self.store))
         self.store.set('owned:OLD', True)
         watched = monitored_symbols(cfg, self.store, [{'symbol': 'OLD'}, {'symbol': 'MANUAL'}])

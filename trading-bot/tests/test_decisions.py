@@ -2,11 +2,9 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 from app.engine import Engine
-from app.models import strategy_signature
 from app.portfolio import PortfolioEngine
-from app.store import utcnow
 from app.web import create_app
-from test_system import TempCase, models
+from test_system import TempCase, outlook
 
 
 class DecisionFixture(TempCase):
@@ -33,16 +31,10 @@ class DecisionFixture(TempCase):
         self.engine.research_tick = Mock()
         self.store.set('entries_enabled', True)
 
-    def prediction(self, action, symbol='SPY', news=None, stale=False, votes=None):
-        at = '2026-10-14T04:00:00Z'
-        if stale:
-            at = '2026-09-01T13:40:00Z'
-        self.store.set(f'model:{symbol}', {'version': 'v1', 'data_through': at,
-            'strategy_signature': strategy_signature(self.cfg)})
-        self.store.set(f'prediction:{symbol}', {'symbol': symbol, 'model_version': 'v1', 'bar_at': at,
-            'eligible': True, 'expected_return': {'BUY': .01, 'SELL': -.01, 'HOLD': 0}[action],
-            'forecast_signal': action, 'trading_mode': self.mode, 'models': models(*(votes or [action]))})
-        self.store.set(f'research:{symbol}', {'status': 'ready', 'at': utcnow(), 'bar_at': at,
+    def prediction(self, action, symbol='SPY', news=None, stale=False, **changes):
+        at = '2026-09-01T04:00:00Z' if stale else '2026-10-14T04:00:00Z'
+        self.store.set(f'prediction:{symbol}', outlook(action, symbol, at, **changes))
+        self.store.set(f'research:{symbol}', {'status': 'ready', 'at': '2026-10-15T12:00:00+00:00', 'bar_at': at,
             'action': news or action, 'trading_mode': self.mode})
 
     def position(self, pnl='-.005', owned=True):
@@ -83,18 +75,28 @@ class PositionDecisionTests(DecisionFixture):
         self.broker.submit.assert_not_called()
         self.broker.cancel.assert_not_called()
 
-    def test_disagreement_keeps_owned_shares(self):
+    def test_good_news_cannot_stop_a_sale_nor_start_a_purchase(self):
         self.position()
-        self.prediction('SELL', news='BUY', votes=['SELL', 'SELL', 'HOLD'])
+        self.prediction('SELL', news='BUY')
+        self.assertEqual(self.decision()['action'], 'SELL')
+        self.broker.submit.assert_called_once()
+        self.prediction('HOLD', symbol='QQQ', news='BUY')
+        self.decision()
+        self.broker.submit.assert_called_once()
+
+    def test_bad_news_stops_a_purchase_but_does_not_sell(self):
+        self.prediction('BUY', news='SELL')
+        forecast = self.decision()
+        self.assertEqual(forecast['action'], 'WAIT')
+        self.assertIn('Nachrichten', forecast['reason'])
+        self.position()
         self.assertEqual(self.decision()['action'], 'HOLD')
         self.broker.submit.assert_not_called()
 
     def test_bullish_owned_stock_holds_and_other_candidate_can_buy(self):
         self.position()
-        self.prediction('BUY')
+        self.prediction('BUY', edge=.02)
         self.prediction('BUY', symbol='QQQ')
-        prediction = self.store.get('prediction:SPY')
-        self.store.set('prediction:SPY', {**prediction, 'expected_return': .02})
         self.assertEqual(self.decision()['action'], 'HOLD')
         self.broker.submit.assert_called_once()
         payload = self.broker.submit.call_args.args[0]
@@ -106,7 +108,7 @@ class PositionDecisionTests(DecisionFixture):
         self.store.set('entries_enabled', False)
         forecast = self.decision()
         self.assertEqual(forecast['action'], 'SELL')
-        self.assertIn('regardless of current profit or loss', forecast['reason'])
+        self.assertIn('egal ob mit Gewinn oder Verlust', forecast['reason'])
         payload = self.broker.submit.call_args.args[0]
         self.assertEqual((payload['symbol'], payload['side'], payload['qty']), ('SPY', 'sell', '4'))
 
@@ -124,11 +126,11 @@ class PositionDecisionTests(DecisionFixture):
         self.assertEqual(self.broker.submit.call_args.args[0]['side'], 'sell')
 
     def test_stop_overrides_neutral_outlook_and_stale_forecast(self):
-        self.position(pnl=str(-self.cfg.stop_loss))
+        self.position(pnl=str(-self.cfg.prediction_stop_loss))
         self.prediction('HOLD', stale=True)
         forecast = self.decision()
         self.assertEqual(forecast['action'], 'SELL')
-        self.assertIn('stop-loss reached', forecast['reason'])
+        self.assertIn('Stop-Loss erreicht', forecast['reason'])
         self.broker.submit.assert_called_once()
 
     def test_account_loss_exit_overrides_bullish_outlook(self):
@@ -137,7 +139,7 @@ class PositionDecisionTests(DecisionFixture):
         self.broker.account.return_value['equity'] = '9700'
         forecast = self.decision()
         self.assertEqual(forecast['action'], 'SELL')
-        self.assertIn('daily-loss limit', forecast['reason'])
+        self.assertIn('Tagesverlustgrenze', forecast['reason'])
         self.broker.submit.assert_called_once()
 
     def test_external_holding_waits_even_for_bearish_forecast_below_stop(self):

@@ -1,39 +1,12 @@
-"""Listing discovery and validation must match the strategy that can actually trade."""
-from dataclasses import replace
+"""Listing discovery must match what can actually be traded, and the diagnosis must say what is missing."""
 import time
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
-import numpy as np
-import pandas as pd
-
-from app.features import dataset
-from app.models import train_symbol, strategy_signature
 from app.trading212 import resolve_mappings, Trading212
 from app.trading212_engine import context
 from app.web import create_app
-from test_system import bars
+from test_system import outlook
 from test_trading212 import Fixture, EngineFixture, instrument, SPEC, TICKER, NOW
-
-
-class KnownOutcomes:
-    """Deterministic votes on held-out rows, so validation policy can be checked independently of fitting."""
-    def __init__(self, targets, correct=True):
-        self.targets, self.correct = targets, correct
-
-    def predict(self, x):
-        positive = self.targets.reindex(x.index).to_numpy() > 0
-        return np.where(positive == self.correct, .01, -.01)
-
-
-def alternating_bars():
-    frame = bars(430)
-    # Small gains and larger losses: averaging unrelated individual strategies fails,
-    # while a consensus that trades only the gains remains profitable after costs.
-    price = 100 * np.cumprod(1 + np.resize([.006, -.04], len(frame)))
-    frame["open"] = frame["close"] = price
-    frame["high"], frame["low"] = price * 1.001, price * .999
-    frame.attrs["source_signature"] = "verified-listing"
-    return frame
 
 
 class ListingResolutionTests(Fixture):
@@ -133,63 +106,6 @@ class NativeTickerExecutionTests(EngineFixture):
         self.broker.submit.assert_not_called()
 
 
-class ConsensusValidationTests(Fixture):
-    def fitted(self, correct=(True, True, False), votes=2, old=None):
-        cfg, store = context(replace(self.cfg, trading212_min_votes=votes), "daily")
-        frame = alternating_bars()
-        if old:
-            store.set(f"model:{TICKER}", {"version": "research", "eligible": False,
-                "strategy_signature": strategy_signature(cfg), "input_signature": "verified-listing",
-                "data_through": "2020-01-01T00:00:00+00:00", **old})
-        target = dataset(frame).target
-        names = {"ridge": correct[0], "extra_trees": correct[1], "hist_gradient": correct[2]}
-        with patch("app.models.fit_model", side_effect=lambda name, data: KnownOutcomes(target, names[name])):
-            train_symbol(cfg, store, TICKER, frame)
-        return cfg, store, store.get(f"model:{TICKER}")
-
-    def test_consensus_is_judged_on_its_own_walk_forward_trades(self):
-        _, _, meta = self.fitted()
-        individual = np.mean([f["net_return"] for report in meta["reports"].values() for f in report["walk_forward"]])
-        self.assertLess(individual, 0)  # The previous, unrelated gate rejected this strategy.
-        self.assertTrue(all(f["net_return"] > 0 for f in meta["ensemble_walk_forward"]))
-        self.assertTrue(meta["eligible"])
-        self.assertTrue(meta["validation"]["passed"])
-
-    def test_three_vote_setting_is_also_enforced_in_validation(self):
-        _, _, meta = self.fitted(votes=3)
-        self.assertEqual(meta["metrics"]["active_trades"], 0)
-        self.assertFalse(meta["eligible"])
-        self.assertFalse(meta["validation"]["checks"]["trades"])
-        self.assertIn("Only 0 validation trades", meta["validation"]["reasons"][0])
-
-    def test_unprofitable_consensus_remains_blocked(self):
-        _, _, meta = self.fitted(correct=(False, False, True))
-        self.assertFalse(meta["eligible"])
-        self.assertFalse(meta["validation"]["checks"]["return"])
-        self.assertFalse(meta["validation"]["checks"]["walk_forward"])
-
-    def test_unvalidated_incumbent_cannot_veto_a_valid_candidate(self):
-        with patch("app.models.load_bundle", side_effect=AssertionError("Research models are not trading incumbents")):
-            _, _, meta = self.fitted(old={"file": "old-research.joblib", "trained_through": "2099-01-01"})
-        self.assertTrue(meta["eligible"])
-        self.assertNotEqual(meta["version"], "research")
-
-    def test_expired_or_unvalidated_models_are_replaced_even_by_an_unvalidated_one(self):
-        # Before, such a stock stayed on "Model expired; awaiting retraining" for good after a week.
-        now = pd.Timestamp.now(tz="UTC")
-        for eligible, age_days, replaced in ((False, 1, True), (True, 8, True), (True, 1, False)):
-            with self.subTest(eligible=eligible, age_days=age_days), patch("app.models.load_bundle", return_value={
-                    "trained_through": "2020-01-01", "models": {"any": Mock(predict=lambda rows: np.zeros(len(rows)))}}):
-                _, _, meta = self.fitted(correct=(False, False, True), old={
-                    "eligible": eligible, "created_at": (now - pd.Timedelta(days=age_days)).isoformat()})
-                self.assertEqual(meta["version"] != "research", replaced)
-
-    def test_vote_and_risk_settings_invalidate_old_trading212_validation(self):
-        cfg, _ = context(self.cfg, "daily")
-        for changes in ({"trading212_min_votes": 3}, {"min_trades": 8}, {"max_drawdown": .1}):
-            self.assertNotEqual(strategy_signature(cfg), strategy_signature(replace(cfg, **changes)))
-
-
 class DiagnosticDetailTests(EngineFixture):
     def test_failed_computations_are_reported_separately_from_red_tests(self):
         self.engine.store.set("loop_strategies", self.engine.source.get("loop_strategies"))
@@ -204,48 +120,14 @@ class DiagnosticDetailTests(EngineFixture):
         step = next(s for s in state["diagnosis"] if s["step"] == "Trading-Loop")
         self.assertIn("worker timed out", step["detail"])
 
-    def test_no_qualified_model_or_order_is_a_waiting_state(self):
-        self.cfg = replace(self.cfg, trading212_research_trades=False)
-        cfg, daily = context(self.cfg, "daily")
-        daily.set("stocks", [{"symbol": TICKER, "signal": "HOLD"}])
-        daily.set(f"model:{TICKER}", {"eligible": False, "validation": {"reasons": ["Only 0 validation trades; at least 5 required"]}})
-        state = create_app(self.cfg, self.store).test_client().get("/api/state").get_json()["trading212"]
-        steps = {s["step"]: s for s in state["diagnosis"]}
-        self.assertIsNone(steps["Prognose-Modelle"]["ok"])
-        self.assertIn("Only 0 validation trades", steps["Prognose-Modelle"]["detail"])
-        self.assertIsNone(steps["Orders"]["ok"])
-
-    def test_a_failed_training_worker_remains_an_error(self):
-        _, daily = context(self.cfg, "daily")
-        daily.set("training", {"status": "worker failed", "message": "training process exited"})
-        state = create_app(self.cfg, self.store).test_client().get("/api/state").get_json()["trading212"]
-        step = next(s for s in state["diagnosis"] if s["step"] == "Prognose-Modelle")
-        self.assertIs(step["ok"], False)
-        self.assertIn("training process exited", step["detail"])
-
-
-class ValidationRefreshTests(EngineFixture):
-    def setup_attempt(self, signature):
-        worker = self.engine.predictions
-        frame = bars()
-        frame.attrs["source_signature"] = "listing"
-        worker.set_frames({TICKER: frame})
-        worker.store.set(f"model:{TICKER}", {"strategy_signature": "old-schema", "input_signature": "listing",
-            "created_at": pd.Timestamp.now(tz="UTC").isoformat(), "data_through": frame.index[-1].isoformat()})
-        worker.store.set("last_full_training", time.time())
-        worker.store.set(f"training_attempt:{TICKER}", time.time())
-        worker.store.set(f"training_attempt_signature:{TICKER}", signature)
-        return worker
-
-    def test_new_validation_settings_retrain_without_waiting_for_an_old_failure_backoff(self):
-        worker = self.setup_attempt("old-schema:listing")
-        with patch("app.trading212_prediction.mp.get_context") as spawn:
-            worker.training_tick()
-            spawn.return_value.Process.return_value.start.assert_called_once()
-        worker.trainer = None
-
-    def test_a_failure_under_the_same_settings_keeps_its_backoff(self):
-        worker = self.setup_attempt(strategy_signature(self.engine.daily_cfg) + ":listing")
-        with patch("app.trading212_prediction.mp.get_context") as spawn:
-            worker.training_tick()
-            spawn.assert_not_called()
+    def test_missing_forecasts_or_orders_are_a_waiting_state(self):
+        daily = context(self.cfg, "daily")[1]
+        def steps():
+            state = create_app(self.cfg, self.store).test_client().get("/api/state").get_json()["trading212"]
+            return {s["step"]: s for s in state["diagnosis"]}
+        daily.set("stocks", [{"symbol": TICKER, "signal": "HOLD", "forecast": {"reason": "Wartet auf die erste Prognose"}}])
+        self.assertEqual((steps()["Prognosen"]["ok"], steps()["Orders"]["ok"]), (None, None))
+        self.assertIn("0 von 1 Werten", steps()["Prognosen"]["detail"])
+        daily.set("stocks", [{"symbol": TICKER, "signal": "BUY", "forecast": outlook("BUY", TICKER)}])
+        self.assertTrue(steps()["Prognosen"]["ok"])
+        self.assertIn(f"1 von 1 Werten, Kaufsignal heute: {TICKER}", steps()["Prognosen"]["detail"])

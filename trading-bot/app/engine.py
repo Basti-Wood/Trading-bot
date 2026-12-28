@@ -1,22 +1,17 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
-import multiprocessing as mp
 import threading
 import time
 from zoneinfo import ZoneInfo
 from contextlib import nullcontext
-import psutil
 import pandas as pd
 
 from .broker import Alpaca
 from .execution import Executor
 from .decisions import position_context, position_decision
-from .models import train_worker, predict, strategy_signature
-from .prediction_quality import forecast_quality
-from .feedback import capture_forecast, resolve_outcomes
-from . import loop, regime, streak
-from .research import Research, ballots, combine
+from . import forecast as forecasting, loop, regime, streak
+from .research import Research, news_vote
 from .store import utcnow
 from .universe import active_symbols, monitored_symbols, scan, entries_ready
 
@@ -27,12 +22,9 @@ class Engine:
         self.broker = Alpaca(config)
         self.executor = Executor(config, store, self.broker)
         self.stop = threading.Event()
-        self.trainer = None
-        self.training_started = 0
         self.research_thread = None
         self.research_lock = None
         self.thread = None
-        self.monitor = None
         self.cached = {}
         self.forecast_attempts = {}
         self.regime_thread = None
@@ -61,68 +53,13 @@ class Engine:
             store.set("loop_retest", {**retest, "status": "abgebrochen", "at": utcnow()})
 
     def start(self):
-        self.monitor = threading.Thread(target=self.monitor_training, name="training-watchdog", daemon=True)
-        self.monitor.start()
         self.thread = threading.Thread(target=self.run, name="trading-engine", daemon=True)
         self.thread.start()
 
     def shutdown(self):
         self.stop.set()
-        if self.monitor:
-            self.monitor.join(timeout=3)
-        if self.trainer and self.trainer.is_alive():
-            self.trainer.terminate()
-            self.trainer.join(timeout=5)
         if self.thread:
             self.thread.join(timeout=3)
-
-    def monitor_training(self):
-        while not self.stop.is_set():
-            try:
-                self.training_tick()
-            except Exception as exc:
-                self.store.set("training", {"status": "failed", "message": str(exc)[:240], "at": utcnow()})
-            self.stop.wait(2)
-
-    def training_tick(self, allow_start=True):
-        if self.config.loop:
-            return  # Trading-loop strategies are tested in the trading-loop folder, not trained here.
-        if self.trainer:
-            if self.trainer.is_alive():
-                try:
-                    rss = psutil.Process(self.trainer.pid).memory_info().rss / 1024**2
-                except psutil.NoSuchProcess:
-                    return
-                if rss > self.config.training_memory_mb or time.monotonic() - self.training_started > self.config.training_timeout:
-                    self.trainer.terminate()
-                    self.trainer.join(timeout=5)
-                    self.store.set("training", {"status": "resource limit reached", "at": utcnow()})
-                return
-            self.trainer.join(timeout=1)
-            if self.trainer.exitcode and self.store.get("training", {}).get("status") == "running":
-                self.store.set("training", {"status": "worker failed", "at": utcnow()})
-            self.trainer = None
-        if not allow_start:
-            return
-        last = self.store.get("last_training_attempt", 0)
-        requested = self.store.get("train_requested", False)
-        # Daily scheduled retraining happens outside regular market hours.
-        local = datetime.now(ZoneInfo("America/New_York"))
-        off_hours = local.weekday() >= 5 or not (9 <= local.hour < 17)
-        due = time.time() - self.store.get("last_full_training", 0) > self.config.retrain_hours * 3600
-        symbols = self.store.get("monitor_symbols", active_symbols(self.config, self.store))
-        missing = [s for s in symbols if (not self.store.get(f"model:{s}") or self.store.get(f"model:{s}").get("strategy_signature") != strategy_signature(self.config))
-                   and time.time() - self.store.get(f"training_attempt:{s}", 0) > 3600]
-        if self.config.configured and symbols and (requested or missing or due and off_hours) and time.time() - last > 60:
-            self.store.set("train_requested", False)
-            self.store.set("last_training_attempt", time.time())
-            self.store.set("training", {"status": "starting", "at": utcnow()})
-            targets = symbols if requested or due and off_hours else missing
-            if requested or due and off_hours:
-                self.store.set("last_full_training", time.time())
-            self.trainer = mp.get_context("spawn").Process(target=train_worker, args=(self.config, targets), daemon=True)
-            self.trainer.start()
-            self.training_started = time.monotonic()
 
     def research_attempt(self, symbol):
         """Today's news-request record for a stock. Journals from the first bot version stored a bare
@@ -139,7 +76,7 @@ class Engine:
         if self.research_thread and self.research_thread.is_alive():
             return
         if not self.config.llm_key:
-            self.store.set("research_status", {"status": "news disabled; prediction models decide"})
+            self.store.set("research_status", {"status": "disabled", "message": "Nachrichten sind aus (kein FreeLLM-Schlüssel); die Prognose entscheidet allein"})
             return
         if not forecasts:
             return
@@ -190,7 +127,6 @@ class Engine:
         self.scan_thread = threading.Thread(target=work, name="market-scanner", daemon=True)
         self.scan_thread.start()
 
-
     def forecast_tick(self, symbols, day):
         if self.config.loop:
             self.retest_tick()
@@ -198,33 +134,27 @@ class Engine:
             return
         if self.config.loop:
             return self.loop_tick()
-        # Refresh daily inputs after session close as well as before the open.
+        # Refresh the forecasts after the session close as well as before the open.
         slot = int(time.time() // 1800)
         # Bound the in-memory cache even as discovery rotates through new stocks.
         self.cached = {s: v for s, v in self.cached.items() if s in symbols}
         self.forecast_attempts = {s: v for s, v in self.forecast_attempts.items() if s in symbols}
+        due = [s for s in symbols if self.cached.get(s) != slot and time.time() - self.forecast_attempts.get(s, 0) >= 60]
+        if not due:
+            return
+
         def work():
-            broker = Alpaca(self.config)
-            for symbol in symbols:
+            broker, index = Alpaca(self.config), None
+            for symbol in due:
                 if self.stop.is_set():
                     return
-                meta = self.store.get(f"model:{symbol}")
-                if not meta or meta.get("strategy_signature") != strategy_signature(self.config):
-                    continue
-                key = (slot, meta["version"])
-                if self.cached.get(symbol) == key:
-                    continue
-                if time.time() - self.forecast_attempts.get(symbol, 0) < 60:
-                    continue
                 self.forecast_attempts[symbol] = time.time()
                 try:
-                    bars = broker.bars(symbol)
-                    resolve_outcomes(self.config, self.store, symbol, bars)
-                    forecast = predict(self.config, meta, bars)
-                    capture_forecast(self.config, self.store, forecast)
-                    self.store.set(f"prediction:{symbol}", forecast)
-                    self.cached[symbol] = key
+                    index = broker.bars(self.config.benchmark) if index is None else index
+                    forecasting.refresh(self.config, self.store, symbol, broker.bars(symbol), index)
+                    self.cached[symbol] = slot
                 except Exception as exc:
+                    self.store.set(f"prediction_error:{symbol}", {"message": str(exc)[:240], "at": utcnow()})
                     self.store.event("error", {"symbol": symbol, "message": str(exc)[:240]})
         self.forecast_thread = threading.Thread(target=work, name="forecasts", daemon=True)
         self.forecast_thread.start()
@@ -360,32 +290,23 @@ class Engine:
         if self.config.loop:
             stop = (self.rules or {}).get("stop_loss")
             return stop / 100 if stop else self.config.stop_loss
-        return self.config.stop_loss
-
-    def loop_decision(self, forecast, now):
-        signal, reason = forecast["signal"], forecast.get("reason", "")
-        if signal != "BUY":
-            return signal, reason
-        if self.store.get("halt"):
-            return "HOLD", "Drawdown-Stopp aus risiko.py aktiv; keine neuen Käufe"
-        if not (self.rules or {}).get("ok"):
-            return "HOLD", "risiko.py ist unvollständig; keine neuen Käufe"
-        # A buy signal is valid only for the session right after its bar, like the backtest's next open.
-        if forecast.get("target_session") not in self.sessions:
-            return "HOLD", "Kaufsignal gilt nicht für die aktuelle Handelssitzung"
-        return signal, reason
-
-    def stale_forecast(self, forecast, now):
-        meta = self.store.get(f"model:{forecast['symbol']}")
-        return forecast_quality(self.config, meta, forecast, now)["reason"]
+        return self.config.prediction_stop_loss
 
     def forecast_decision(self, forecast, now):
         if self.config.loop:
-            return self.loop_decision(forecast, now)
-        stale = self.stale_forecast(forecast, now)
-        if stale:
-            return "HOLD", stale
-        signal, reason = combine(forecast, self.store.get(f"research:{forecast['symbol']}"), min_votes=self.config.min_votes)
+            signal, reason = forecast["signal"], forecast.get("reason", "")
+        else:
+            news = news_vote(forecast, self.store.get(f"research:{forecast['symbol']}"), now)
+            signal, reason = forecasting.decide(forecast, now, news)
+        if signal != "BUY":
+            return signal, reason
+        if self.config.loop and self.store.get("halt"):
+            return "HOLD", "Drawdown-Stopp aus risiko.py aktiv; keine neuen Käufe"
+        if self.config.loop and not (self.rules or {}).get("ok"):
+            return "HOLD", "risiko.py ist unvollständig; keine neuen Käufe"
+        # A buy signal is valid only for the session right after its bar, like the tests' next open.
+        if forecast.get("target_session") not in self.sessions:
+            return "HOLD", "Kaufsignal gilt nicht für die aktuelle Handelssitzung"
         return signal, reason
 
     def queue_session(self, clock, now):
@@ -482,14 +403,14 @@ class Engine:
                         self.store.set(f"unbracketed:{symbol}", None)
                 elif self.config.coordinated:
                     self.store.set(f"flat_observed:{symbol}", None)
-                exit_reason = (self.store.get(f"exit_reason:{symbol}") or "Completing the previously requested exit") if self.store.get(f"exit_pending:{symbol}", False) else None
+                exit_reason = (self.store.get(f"exit_reason:{symbol}") or "Begonnener Verkauf läuft weiter") if self.store.get(f"exit_pending:{symbol}", False) else None
                 if pos and float(pos["qty"]) > 0 and owned:
                     streak.remember(self.store, pos)
                     pnl_fraction = float(pos.get("unrealized_plpc") or 0)
                     if loss_breach:
-                        exit_reason = "Account daily-loss limit reached"
+                        exit_reason = "Tagesverlustgrenze des Kontos erreicht"
                     elif pnl_fraction <= -self.stop_limit():
-                        exit_reason = "Position stop-loss reached" + (" (risiko.py)" if self.config.loop else "")
+                        exit_reason = "Stop-Loss erreicht" + (" (risiko.py)" if self.config.loop else "")
                     elif halt:
                         exit_reason = "Maximaler Drawdown aus risiko.py erreicht; Position wird geschlossen"
                     elif self.config.loop and not loop.owner_version(self.store, symbol):
@@ -498,9 +419,9 @@ class Engine:
                     if guard and not exit_reason:
                         # Fractional entries carry no broker bracket; enforce its levels here.
                         if pnl_fraction <= -guard["stop"]:
-                            exit_reason = "Stop-loss reached (bot-managed for fractional shares)"
+                            exit_reason = "Stop-Loss erreicht (Bruchteile, vom Bot überwacht)"
                         elif guard.get("target") and pnl_fraction >= guard["target"]:
-                            exit_reason = "Take-profit reached (bot-managed for fractional shares)"
+                            exit_reason = "Kursziel erreicht (Bruchteile, vom Bot überwacht)"
                 if exit_reason and pos and float(pos["qty"]) > 0 and owned:
                     # Keep the exit visible even if another symbol used this snapshot.
                     self.store.set(f"exit_pending:{symbol}", True)
@@ -513,14 +434,13 @@ class Engine:
         if phase == "risk":
             return acted
         forecasts = [dict(p) for p in map(self.prediction, symbols) if p]
-        # Consider sales first, then the highest predicted returns. A held stock, exhausted
+        # Consider sales first, then the strongest forecasts. A held stock, exhausted
         # allocation or duplicate intent must not starve other candidates.
-        forecasts.sort(key=lambda f: (f["forecast_signal"] != "SELL", -f["expected_return"], f["symbol"]))
+        forecasts.sort(key=lambda f: (f["forecast_signal"] != "SELL", -f.get("edge", f["expected_return"]), f["symbol"]))
         candidates = set(active_symbols(self.config, self.store))
         for forecast in forecasts:
             symbol = forecast["symbol"]
             try:
-                research = self.store.get(f"research:{symbol}")
                 action, reason = self.forecast_decision(forecast, now)
                 position = position_context(self.config, self.store, symbol, positions)
                 action, reason = position_decision(action, reason, position)
@@ -528,39 +448,35 @@ class Engine:
                 exiting = position["owned"] and self.store.get(f"exit_pending:{symbol}", False)
                 if exiting:
                     action = "SELL"
-                    reason = (self.store.get(f"exit_reason:{symbol}") or "Completing the previously requested exit") + "; " + (self.store.get(f"exit_status:{symbol}") or "Exit pending")
+                    reason = (self.store.get(f"exit_reason:{symbol}") or "Begonnener Verkauf läuft weiter") + "; " + (self.store.get(f"exit_status:{symbol}") or "Verkauf folgt")
                     if not clock["is_open"]:
-                        reason = "Market closed; exit pending. " + reason
+                        reason = "Börse geschlossen, Verkauf folgt; " + reason
                 elif not clock["is_open"] and not queued_buy:
-                    reason = "Market closed; " + reason
+                    reason = "Börse geschlossen; " + reason
                 elif not reconciled:
-                    reason = "Unresolved order outcome; new decisions blocked"
+                    reason = "Wartet auf das Ergebnis einer Order"
                 elif action == "BUY" and (symbol not in candidates or not entries_ready(self.config, self.store)):
-                    reason = "Waiting for a complete, fresh market scan and candidate selection"
-                elif queued_buy and forecast.get("target_session") != queue_session:
-                    reason = "Waiting for a completed daily forecast targeting the next market session"
+                    reason = "Wartet auf die nächste Auswahl des Scanners"
                 elif action == "BUY" and not entry_window and not queued_buy:
-                    reason = "Outside the strategy entry window"
+                    reason += "; gekauft wird nur von 9:35 bis 9:59 Uhr New Yorker Zeit"
                 elif not acted and action in {"BUY", "SELL"}:
                     if action == "SELL":
                         self.store.set(f"exit_pending:{symbol}", True)
                         self.store.set(f"exit_reason:{symbol}", reason)
-                    queue_args = {"queued_for_open": True, "reference_price": forecast.get("last_close")} if queued_buy else {}
+                    entry = {"queued_for_open": True, "reference_price": forecast.get("last_close")} if queued_buy else {}
                     if self.config.loop and action == "BUY":
-                        queue_args.update(stop_fraction=self.stop_limit() if self.rules.get("ok") else None,
-                                          test=forecast.get("test"))
+                        entry.update(stop_fraction=self.stop_limit() if self.rules.get("ok") else None, test=forecast.get("test"))
                         # Recorded before the order: the buying version decides this position's exit.
                         self.store.set(f"loop_owner:{symbol}", forecast["version"])
+                    elif action == "BUY":
+                        entry.update(stop_fraction=self.stop_limit(), size=forecast["size"])
                     status = self.executor.execute(symbol, action, queue_session if queued_buy else day, account, positions, orders,
-                                                   loss_breach=loss_breach, **queue_args)
+                                                   loss_breach=loss_breach, **entry)
                     if action == "SELL":
                         self.store.set(f"exit_status:{symbol}", status)
                     reason += "; " + status
                     acted = bool(self.executor.changed)
-                votes = {forecast.get("version", "Trading-Loop"): forecast.get("signal")} if self.config.loop else ballots(forecast, research)
-                forecast.update({"action": action, "reason": reason, "research": research,
-                                 "votes": votes,
-                                 "position": position, "decision_at": utcnow()})
+                forecast.update({"action": action, "reason": reason, "position": position, "decision_at": utcnow()})
                 previous = self.store.get(f"forecast:{symbol}", {})
                 if previous.get("action") != action or previous.get("reason") != reason:
                     self.store.event("decision", {"symbol": symbol, "action": action, "reason": reason})

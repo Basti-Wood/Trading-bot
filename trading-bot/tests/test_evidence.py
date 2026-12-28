@@ -1,37 +1,11 @@
+"""Provenance of the news used, and which assets may be traded at all."""
 from dataclasses import replace
-import hashlib
 import json
 from unittest.mock import Mock
 import pandas as pd
-from app.config import Config
 from app.evidence import provenance
-from app.models import strategy_signature
-from app.prediction_quality import forecast_quality
 from app.research import Research
 from test_system import TempCase
-
-
-class ForecastQualityTests(TempCase):
-    def test_expiry_is_per_stock_and_distinct_from_fresh_inputs(self):
-        cfg=replace(self.cfg, model_max_age_hours=24)
-        now=pd.Timestamp('2026-10-22T14:00:00Z')
-        forecast={'symbol':'SPY','model_version':'one','bar_at':'2026-10-21T04:00:00Z'}
-        meta={'version':'one','strategy_signature':strategy_signature(cfg),'data_through':forecast['bar_at'],
-              'created_at':'2026-10-20T14:00:00Z'}
-        self.assertEqual(forecast_quality(cfg,meta,forecast,now)['status'],'model_expired')
-        recent={**meta,'created_at':'2026-10-22T10:00:00Z'}
-        self.assertTrue(forecast_quality(cfg,recent,forecast,now)['ready'])
-        self.assertFalse(forecast_quality(cfg,{**recent,'version':'two'},forecast,now)['ready'])
-
-    def test_future_naive_and_bad_timestamps_abstain_and_config_is_bounded(self):
-        cfg=self.cfg; now=pd.Timestamp('2026-10-22T14:00:00Z')
-        f={'model_version':'one','bar_at':'2026-10-21T04:00:00Z'}
-        meta={'version':'one','strategy_signature':strategy_signature(cfg),'data_through':f['bar_at']}
-        for date in ('bad','2026-10-22T10:00:00','2026-10-23T00:00:00Z'):
-            self.assertFalse(forecast_quality(cfg,{**meta,'created_at':date},f,now)['ready'])
-        for hours in (0, float('nan'), 721):
-            with self.assertRaises(ValueError):
-                Config(model_max_age_hours=hours)
 
 
 class EvidenceTests(TempCase):
@@ -74,6 +48,6 @@ class StockOnlyBoundaryTests(TempCase):
         broker.asset.return_value={'tradable':True,'status':'active','class':'crypto'}
         self.store.set('entries_enabled',True)
         result=Executor(self.cfg,self.store,broker).execute('OTHER','BUY','2026-10-22',
-            {'status':'ACTIVE','equity':'10000','cash':'10000','buying_power':'10000'},[],[])
-        self.assertIn('US stock or ETF',result)
+            {'status':'ACTIVE','equity':'10000','cash':'10000','buying_power':'10000'},[],[],stop_fraction=.15)
+        self.assertIn('nicht handelbar', result)
         broker.submit.assert_not_called()

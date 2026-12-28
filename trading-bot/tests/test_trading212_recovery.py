@@ -126,7 +126,10 @@ class WorkerRecoveryTests(EngineFixture):
         self.frame.index = pd.bdate_range(end="2026-10-22", periods=len(self.frame), tz="Europe/Berlin").tz_convert("UTC")
         self.frame.attrs["market_timezone"] = "Europe/Berlin"
         self.data.bars.return_value = self.frame
-        self.engine.predictions.forecast = Mock()
+        patcher = patch("app.trading212_engine.forecasting.refresh")
+        self.forecasts = patcher.start()  # called with (config, book, ticker, candles, index)
+        self.addCleanup(patcher.stop)
+        self.engine.config = replace(self.engine.config, trading212_benchmark=TICKER)
         self.engine.store.set("loop_strategies", self.engine.source.get("loop_strategies"))
 
     def refresh(self):
@@ -144,7 +147,7 @@ class WorkerRecoveryTests(EngineFixture):
         with patch("app.trading212_engine.loop.evaluate", return_value=result) as evaluate:
             self.refresh()
             self.engine.loop_thread.join(timeout=5)
-        frame = self.engine.predictions.forecast.call_args.args[1]
+        frame = self.forecasts.call_args.args[3]
         self.assertEqual(frame.attrs["target_session"], "2026-10-23")
         self.assertEqual(evaluate.call_args.args[2][TICKER].attrs["target_session"], "2026-10-23")
         self.engine.cycle(NOW)
@@ -165,7 +168,7 @@ class WorkerRecoveryTests(EngineFixture):
                 self.assertTrue(self.engine.loop_thread.is_alive())
                 self.engine.store.set("retest_requested", True)
                 self.refresh()
-                self.assertEqual(self.engine.predictions.forecast.call_count, 2)
+                self.assertEqual(self.forecasts.call_count, 2)
                 self.assertEqual(self.engine.store.get("data_status")["status"], "ready")
             finally:
                 release.set()

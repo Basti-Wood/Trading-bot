@@ -8,11 +8,10 @@ import pandas as pd
 
 from app.broker import BrokerError
 from app.engine import Engine
-from app.models import strategy_signature, train_worker
 from app.portfolio import PortfolioEngine
-from app.store import Store, StrategyStore, store_for_config, utcnow
+from app.store import Store, store_for_config, utcnow
 from app.web import create_app
-from test_system import TempCase, models
+from test_system import TempCase, outlook
 
 NOW = pd.Timestamp('2026-10-15T13:45:00Z')  # 09:45 New York: both bots may enter
 
@@ -45,10 +44,7 @@ class ParallelTests(TempCase):
 
     def signal(self, symbol, action='BUY'):
         at = '2026-10-14T04:00:00Z'
-        self.daily.store.set(f'model:{symbol}', {'version': 'v1', 'data_through': at,
-                             'strategy_signature': strategy_signature(self.daily.config)})
-        self.daily.store.set(f'prediction:{symbol}', {'symbol': symbol, 'model_version': 'v1', 'bar_at': at,
-            'eligible': True, 'expected_return': .01, 'forecast_signal': action, 'trading_mode': 'daily', 'models': models(action)})
+        self.daily.store.set(f'prediction:{symbol}', outlook(action, symbol, at))
         self.daily.store.set(f'research:{symbol}', {'status': 'ready', 'at': utcnow(), 'bar_at': at, 'action': action, 'trading_mode': 'daily'})
 
     def scalp_signal(self, symbol, probability=.7):
@@ -77,8 +73,8 @@ class ParallelTests(TempCase):
         self.assertEqual(self.broker.account.call_count, 2)
         self.assertEqual(self.store.owner('AAA'), 'daily')
         self.assertEqual(self.store.owner('BBB'), 'scalp')
-        self.assertEqual({o['strategy'] for o in self.store.orders()}, {'daily', 'scalp'})
-        self.assertEqual({o['qty'] for o in self.store.orders()}, {'4'})
+        # Half of the account each: 333 $ at the Prediction-Bot's 15 % stop, 500 $ for the Scalper.
+        self.assertEqual({(o['strategy'], o['qty']) for o in self.store.orders()}, {('daily', '3'), ('scalp', '4')})
 
     def test_scalper_close_does_not_liquidate_daily_holdings(self):
         self.positions()
@@ -176,29 +172,10 @@ class ParallelTests(TempCase):
         self.assertIsNone(self.store.owner('OLD'))
 
     def test_bot_state_is_separate_but_journal_is_shared(self):
-        self.daily.store.set('model:AAA', {'version': 'daily-existing'})
-        self.scalp.store.set('model:AAA', {'version': 'scalp-only'})
-        self.assertEqual(store_for_config(self.scalp.config).get('model:AAA')['version'], 'scalp-only')
-        self.assertEqual(self.store.get('model:AAA')['version'], 'daily-existing')
-        with patch('app.models.Alpaca') as broker, patch('app.models.train_symbol') as train:
-            broker.return_value.bars.return_value = 'bars'
-            train_worker(self.daily.config, ['AAA'])
-        self.assertIsInstance(train.call_args.args[1], StrategyStore)
-        self.assertEqual(train.call_args.args[1].strategy, 'daily')
-        self.assertIsNone(self.scalp.store.get('training'))
-
-    def test_single_training_worker_limit(self):
-        for engine in (self.daily, self.loop):
-            engine.trainer = None
-            engine.training_tick = Mock()
-        def daily_tick(allow_start=True):
-            if allow_start:
-                self.daily.trainer = Mock()
-        self.daily.training_tick.side_effect = daily_tick
-        self.portfolio.training_tick()
-        self.loop.training_tick.assert_called_once_with(allow_start=False)
-        self.portfolio.training_tick()
-        self.assertEqual(self.daily.training_tick.call_count, 3)
+        self.daily.store.set('forecast:AAA', {'action': 'BUY'})
+        self.scalp.store.set('forecast:AAA', {'action': 'WAIT'})
+        self.assertEqual(store_for_config(self.scalp.config).get('forecast:AAA')['action'], 'WAIT')
+        self.assertEqual(self.store.get('forecast:AAA')['action'], 'BUY')
 
     def test_restart_keeps_ownership_and_pauses_all(self):
         self.positions()
@@ -247,17 +224,14 @@ class ParallelTests(TempCase):
 
 
 class UpgradeTests(TempCase):
-    def test_existing_daily_positions_models_and_journal_survive_upgrade(self):
+    def test_existing_daily_positions_and_journal_survive_upgrade(self):
         Engine(self.cfg, self.store)
         self.store.set('owned:SPY', True)
-        self.store.set('model:SPY', {'version': 'existing-daily'})
         self.store.reserve_order('ensemble-legacy', {'symbol': 'SPY', 'side': 'buy', 'status': 'filled'})
         portfolio = PortfolioEngine(replace(self.cfg, trading_mode='both'), self.store)
         daily, loop, scalp, trend = portfolio.engines
         self.assertTrue(daily.store.get('owned:SPY'))
         self.assertFalse(scalp.store.get('owned:SPY'))
-        self.assertEqual(daily.store.get('model:SPY')['version'], 'existing-daily')
-        self.assertIsNone(scalp.store.get('model:SPY'))
         self.assertTrue(daily.store.owns_order({'client_order_id': 'ensemble-legacy'}))
         self.assertFalse(scalp.store.owns_order({'client_order_id': 'ensemble-legacy'}))
         self.assertEqual(len(self.store.orders()), 1)

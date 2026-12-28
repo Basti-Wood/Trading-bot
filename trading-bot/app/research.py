@@ -142,7 +142,7 @@ class Research:
         """One stock, one Llama request, one validated news vote."""
         sources, warnings = self.news(symbol)
         if not sources:
-            raise ValueError("No recent verified news sources; news abstains")
+            raise ValueError("Keine aktuellen Nachrichten zu dieser Aktie")
         model = self.models()[0]
         self.store.set("research_status", {"status": "running", "symbol": symbol, "model": model, "at": utcnow()})
         answer, name = self.ask(model, [{"symbol": symbol, "last_close": forecast["last_close"],
@@ -198,7 +198,7 @@ class Research:
             try:
                 results[symbol] = self.analyze(symbol, forecast)
             except (ValueError, KeyError, TypeError, IndexError, requests.RequestException) as exc:
-                message = str(exc)[:240] if isinstance(exc, ValueError) else "FreeLLM connection failed or reply was malformed"
+                message = str(exc)[:240] if isinstance(exc, ValueError) else "FreeLLM ist nicht erreichbar oder die Antwort unbrauchbar"
                 results[symbol] = {"symbol": symbol, "status": "unavailable", "at": utcnow(), "day": news_day(),
                                    "bar_at": forecast["bar_at"], "action": "HOLD", "message": message}
                 self.store.set(f"research:{symbol}", results[symbol])
@@ -227,41 +227,15 @@ def news_day():
 
 
 def news_vote(forecast, research, now):
-    """The once-per-day LLM outlook as one ballot; missing or stale news is neutral."""
+    """The once-per-day LLM outlook; missing or stale news is neutral."""
     if not research or research.get("status") != "ready":
         return "HOLD"
     try:
         age = (now - datetime.fromisoformat(research["at"])).total_seconds()
     except (KeyError, TypeError, ValueError):
         return "HOLD"
-    # Asked once per completed daily bar; valid until the next session completes (weekends included).
-    if not 0 <= age <= 4 * 86400 or research.get("bar_at") != forecast.get("bar_at"):
+    # Asked once per completed daily bar; valid until the next session completes (weekends included). `now` is the
+    # broker's clock, which may be a little behind this machine's.
+    if not -600 <= age <= 4 * 86400 or research.get("bar_at") != forecast.get("bar_at"):
         return "HOLD"
     return research.get("action") if research.get("action") in {"BUY", "SELL"} else "HOLD"
-
-
-def ballots(forecast, research=None, now=None):
-    """Three prediction models plus the LLM news vote."""
-    now = now or datetime.now(timezone.utc)
-    votes = {m.get("name", m.get("id")): m.get("signal", "HOLD") for m in forecast.get("models", [])}
-    if forecast.get("news", True):
-        # Books without a news source (Trading 212's non-US listings) have only the three models.
-        votes["LLM news"] = news_vote(forecast, research, now)
-    return votes
-
-
-def combine(forecast, research, now=None, min_votes=3):
-    """Trade when at least `min_votes` voters agree on a direction; neutral votes abstain."""
-    votes = ballots(forecast, research, now)
-    buys = sum(v == "BUY" for v in votes.values())
-    sells = sum(v == "SELL" for v in votes.values())
-    tally = f"{buys} BUY / {sells} SELL / {len(votes) - buys - sells} neutral of {len(votes)} votes"
-    if buys >= min_votes and buys > sells:
-        signal, count = "BUY", buys
-    elif sells >= min_votes and sells > buys:
-        signal, count = "SELL", sells
-    else:
-        return "HOLD", f"Fewer than {min_votes} votes agree on a direction ({tally})"
-    if signal == "BUY" and not forecast["eligible"]:
-        return "HOLD", f"{count} votes are bullish ({tally}), but the forecasting ensemble has not passed validation"
-    return signal, f"{count} votes say {signal} ({tally})"

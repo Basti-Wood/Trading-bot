@@ -11,7 +11,6 @@ from zoneinfo import ZoneInfo
 
 from . import loop
 from .allocation import NAMES, allocation
-from .feedback import summary_key
 from .universe import active_symbols
 from .store import StrategyStore
 
@@ -38,17 +37,13 @@ def decision(forecast):
             "version": forecast.get("version")}
 
 
-def models(forecast):
-    return [{"name": m.get("name", m.get("id")), "outlook": m.get("signal"), "expected_return": m.get("expected_return")}
-            for m in (forecast or {}).get("models", [])]
-
-
-def accuracy(cfg, state, symbol):
-    summary = state.get(summary_key(cfg, symbol)) or {}
-    return {"resolved": summary.get("resolved", 0),
-            "models": {name: {"observations": s["observations"], "direction_accuracy": round(s["direction_accuracy"], 3),
-                              "mean_absolute_error": round(s["mae"], 5)}
-                       for name, s in (summary.get("scores") or {}).items()}}
+def price_forecast(forecast):
+    """The Prediction-Bot's price in five trading days, how sure it is, and how close it came before."""
+    if not forecast or "miss" not in forecast:
+        return None
+    return {"horizon": forecast["horizon"], "price": forecast["price"], "edge_over_market": forecast["edge"],
+            "typical_miss": forecast["miss"], "margin": forecast["margin"], "chance_within_margin": forecast["within"],
+            "past_forecasts": forecast["score"]}
 
 
 def loop_view(cfg, state, symbol):
@@ -95,12 +90,9 @@ def trading212(secondary, now=None):
     return {"enabled": True, "entries_enabled": secondary.get("entries_enabled", False), "halt": secondary.get("halt"),
             "trend": {"entries_enabled": trend.get("entries_enabled", False), "halt": trend.get("halt"), "decisions": trend_rows(trend)},
             "prediction": {"entries_enabled": daily.get("entries_enabled", False), "halt": daily.get("halt"),
-                "training": clip((daily.get("training") or {}).get("status"), 60),
-                "decisions": [{"symbol": row["symbol"], "action": row.get("action"),
-                    "reason_text": clip(row.get("reason")), "expected_return": row.get("expected_return"),
-                    "models": models(row), "eligible": row.get("eligible"), "quality": row.get("quality"),
-                    "validation": row.get("validation")}
-                    for row in daily.get("stocks", [])][:MAX_SYMBOLS]},
+                "decisions": [{"symbol": row["symbol"], **(decision(row.get("forecast")) or {}),
+                               "price_forecast": price_forecast(row.get("forecast"))}
+                              for row in daily.get("stocks", [])][:MAX_SYMBOLS]},
             "engine": clip((secondary.get("engine") or {}).get("status"), 40),
             "engine_message_text": clip((secondary.get("engine") or {}).get("message")),
             "data_status": secondary.get("data_status"), "loop_evaluation": secondary.get("loop_evaluation"),
@@ -141,12 +133,11 @@ def summary(config, store, contexts, now=None, secondary=None, money=None):
             if cfg.loop:
                 row["loop"] = loop_view(cfg, state, symbol)
             else:
-                row["models"] = models(state.get(f"prediction:{symbol}") or forecast)
+                row["price_forecast"] = price_forecast(forecast)
             rows.append(row)
         bots.append({"id": cfg.trading_mode, "name": NAMES.get(cfg.trading_mode, cfg.trading_mode),
                      "entries_enabled": state.get("entries_enabled", False), "weight": weights.get(cfg.trading_mode),
-                     "halt": state.get("halt"), "engine": clip((state.get("engine") or {}).get("status"), 40),
-                     "training": clip((state.get("training") or {}).get("status"), 60), "decisions": rows})
+                     "halt": state.get("halt"), "engine": clip((state.get("engine") or {}).get("status"), 40), "decisions": rows})
     report = store.get("news_report") or {}
     news = {"day": report.get("day"), "market_overview_text": clip((report.get("overview") or {}).get("summary"), 1200),
             "stocks": [{"symbol": s.get("symbol"), "news_vote": s.get("action"), "summary_text": clip(s.get("summary"))}
@@ -171,9 +162,7 @@ def stock(config, store, contexts, symbol, secondary=None):
         if cfg.loop:
             view["loop"] = loop_view(cfg, state, symbol)
         else:
-            prediction = state.get(f"prediction:{symbol}")
-            view.update(models=models(prediction or forecast), horizon=(prediction or {}).get("horizon"),
-                        forecast_accuracy=accuracy(cfg, state, symbol))
+            view["price_forecast"] = price_forecast(forecast)
             research = state.get(f"research:{symbol}")
             if research:
                 view["news"] = {"vote": research.get("action"), "at": research.get("at"),
@@ -189,7 +178,7 @@ def stock(config, store, contexts, symbol, secondary=None):
         daily = StrategyStore(secondary.root, "daily")
         forecast = daily.get(f"forecast:{symbol}")
         if forecast:
-            views.setdefault("trading212", {})["prediction"] = {"decision": decision(forecast), "models": models(forecast)}
+            views.setdefault("trading212", {})["prediction"] = {"decision": decision(forecast), "price_forecast": price_forecast(forecast)}
         if row := trend_row(StrategyStore(secondary.root, "trend"), symbol):
             views.setdefault("trading212", {})["trend"] = row
     held = next((p for p in positions(store) if p["symbol"] == symbol), None)

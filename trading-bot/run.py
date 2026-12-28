@@ -1,6 +1,5 @@
 """Start one engine and one WSGI server. Do not use multiple WSGI workers."""
 import atexit
-import multiprocessing
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -31,5 +30,4 @@ def main():
 
 
 if __name__ == "__main__":
-    multiprocessing.freeze_support()
     main()

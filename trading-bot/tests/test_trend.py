@@ -1,7 +1,7 @@
 """Trend-Bot: one rule on both brokers, run through the real engines against in-memory accounts."""
 from dataclasses import replace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
@@ -342,8 +342,9 @@ class AlpacaTests(TempCase):
         self.go()
         daily = self.portfolio.engines[0]
         daily.store.set("entries_enabled", True)
-        status = daily.executor.execute("AAA", "BUY", "2026-10-15", self.broker.account(), self.broker.positions(), self.broker.open_orders())
-        self.assertIn("Alpaca order", status)
+        status = daily.executor.execute("AAA", "BUY", "2026-10-15", self.broker.account(), self.broker.positions(), self.broker.open_orders(),
+                                        stop_fraction=.15)
+        self.assertIn("Order an Alpaca gesendet", status)
 
     def test_signals_come_from_completed_daily_candles(self):
         frames = {"VOO": candles([100.] * 250 + [110.], "2026-10-14", target="2026-10-15")}
@@ -583,9 +584,9 @@ class DashboardTests(TempCase):
         self.european.set("trend_rows", [{"index": SP, "up": True, "reason": "Aufwärtstrend"}])
         steps = lambda: [s["step"] for s in self.client.get("/api/state").get_json()["trading212"]["diagnosis"]]
         self.assertIn("Trend-Bot", steps())
-        self.assertNotIn("Prognose-Modelle", steps())
+        self.assertNotIn("Prognosen", steps())
         self.store.set("allocation", {"weights": {"trend": 0, "daily": 100}})
-        self.assertIn("Prognose-Modelle", steps())
+        self.assertIn("Prognosen", steps())
         self.assertNotIn("Trend-Bot", steps())
 
     def test_the_read_only_view_answers_for_a_fund(self):

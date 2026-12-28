@@ -6,12 +6,11 @@ from app.config import Config
 from app.engine import Engine
 from app.research import Research
 from test_decisions import DecisionFixture
-from test_system import TempCase, models
+from test_system import TempCase, outlook
 
 
 def forecast(symbol, bar_at='2026-10-14T04:00:00Z'):
-    return {'symbol': symbol, 'bar_at': bar_at, 'last_close': 100., 'horizon': 'next session',
-            'forecast_signal': 'BUY', 'expected_return': .01, 'models': models('BUY')}
+    return outlook('BUY', symbol, bar_at)
 
 
 class PerStockResearchTests(TempCase):
@@ -109,7 +108,7 @@ class ResearchScheduleTests(TempCase):
 
 
 class PercentSizingTests(TempCase):
-    def buy(self, equity, symbol, price=100., fractionable=True, **options):
+    def buy(self, equity, symbol, price=100., fractionable=True, size=1., **options):
         from app.execution import Executor
         broker = Mock(base='paper')
         broker.asset.return_value = {'tradable': True, 'status': 'active', 'fractionable': fractionable}
@@ -119,34 +118,45 @@ class PercentSizingTests(TempCase):
         self.store.set('entries_enabled', True)
         executor = Executor(replace(self.cfg, **options), self.store, broker)
         account = {'status': 'ACTIVE', 'equity': str(equity), 'cash': str(equity), 'buying_power': str(equity)}
-        self.status = executor.execute(symbol, 'BUY', '2026-10-15', account, [], [])
+        self.status = executor.execute(symbol, 'BUY', '2026-10-15', account, [], [], size=size,
+                                       stop_fraction=self.cfg.prediction_stop_loss)
         return float(broker.submit.call_args.args[0]['qty']) if broker.submit.called else 0
 
     def test_expensive_stock_is_bought_in_fractions_without_bracket(self):
-        # $500 budget, AMD at $580: the old code refused with "cannot fund one whole share".
+        # $333 budget, AMD at $580: less than one whole share.
         qty = self.buy(10000, 'AMD', price=580., capital=10000, strategy_fraction=.5)
-        self.assertAlmostEqual(qty, .8603)
+        self.assertAlmostEqual(qty, .5735)
         payload = self.broker.submit.call_args.args[0]
         self.assertEqual((payload['type'], payload['time_in_force']), ('limit', 'day'))
         self.assertNotIn('order_class', payload)
-        self.assertIn('fractional shares', self.status)
-        self.assertEqual(self.store.get('unbracketed:AMD'), {'stop': self.cfg.stop_loss, 'target': self.cfg.take_profit})
+        self.assertIn('Bruchteile', self.status)
+        self.assertEqual(self.store.get('unbracketed:AMD'), {'stop': .15, 'target': None})
         self.assertEqual(self.buy(10000, 'MSFT', price=580., fractionable=False, capital=10000, strategy_fraction=.5), 0)
-        self.assertIn('cannot be bought in fractions', self.status)
+        self.assertIn('Bruchteile gibt es von dieser nicht', self.status)
         self.assertEqual(self.buy(5, 'NVDA', price=580.), 0)
-        self.assertIn('$1 minimum', self.status)
+        self.assertIn('Mindestorder von 1 $', self.status)
 
-    def test_whole_share_entries_keep_brackets(self):
+    def test_whole_share_entries_carry_a_resting_stop_but_no_target(self):
         self.buy(100000, 'SPY')
-        self.assertEqual(self.broker.submit.call_args.args[0]['order_class'], 'bracket')
+        payload = self.broker.submit.call_args.args[0]
+        self.assertEqual((payload['order_class'], payload['time_in_force']), ('oto', 'gtc'))
+        self.assertEqual(payload['stop_loss'], {'stop_price': '85.00'})
+        self.assertNotIn('take_profit', payload)
         self.assertIsNone(self.store.get('unbracketed:SPY'))
 
     def test_position_size_scales_with_account_equity(self):
-        # 10% per position of the equity share; limit price 100.20.
-        self.assertEqual(self.buy(100000, 'AAA'), 99)
+        # 1 % risk at a 15 % stop is 6.67 % of the budget per position; limit price 100.20.
+        self.assertEqual(self.buy(100000, 'AAA'), 66)
         self.assertEqual(self.buy(2000, 'BBB', capital_fraction=1.), 1)
-        self.assertEqual(self.buy(100000, 'CCC', capital_fraction=.5), 49)
-        self.assertEqual(self.buy(100000, 'DDD', capital=10000), 9)
+        self.assertEqual(self.buy(100000, 'CCC', capital_fraction=.5), 33)
+        self.assertEqual(self.buy(100000, 'DDD', capital=10000), 6)
+
+    def test_forecasts_that_usually_miss_by_more_than_the_margin_buy_less(self):
+        # 3 % margin: the position limit of 10 % shrinks only once the typical miss is above 4.5 %.
+        self.assertEqual(self.buy(100000, 'AAA', size=.03 / .04), 66)
+        self.assertEqual(self.buy(100000, 'BBB', size=.03 / .06), 49)
+        self.assertEqual(self.store.get('sizing:BBB')['binding'], 'Fehlergrenze der Prognose')
+        self.assertEqual(self.buy(100000, 'CCC', size=0), 0)
 
     def test_sizing_capital(self):
         self.assertEqual(Config(capital_fraction=.25).sizing_capital(40000), 10000)
@@ -163,7 +173,7 @@ class BotManagedExitTests(DecisionFixture):
         self.prediction('HOLD')
         forecast = self.decision()
         self.assertEqual(forecast['action'], 'SELL')
-        self.assertIn('Take-profit reached', forecast['reason'])
+        self.assertIn('Kursziel erreicht', forecast['reason'])
 
     def test_guard_cleared_when_flat(self):
         self.store.set('owned:SPY', True)
@@ -173,8 +183,8 @@ class BotManagedExitTests(DecisionFixture):
         self.assertIsNone(self.store.get('unbracketed:SPY'))
 
 
-class VoteConfigTests(TempCase):
-    def test_vote_settings_are_bounded_and_removed_modes_refused(self):
-        for options in ({'min_votes': 1}, {'min_votes': 5}, {'trading_mode': 'daytrade'}, {'trading_mode': 'loop_day'}):
+class RemovedModeTests(TempCase):
+    def test_removed_modes_are_refused(self):
+        for options in ({'trading_mode': 'daytrade'}, {'trading_mode': 'loop_day'}):
             with self.assertRaises(ValueError):
                 Config(**options)

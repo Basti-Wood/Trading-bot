@@ -159,16 +159,12 @@ class ScalpEngine:
         self.broker = broker or Alpaca(config)
         self.executor = Executor(config, store, self.broker)
         self.stop = threading.Event()
-        self.trainer = None            # PortfolioEngine's training slot is for model processes; none here
         self.models, self.model_day = {}, None
         self.latest = {}               # symbol -> probability and levels from the last closed bar
         self.cache = BarCache()
         self.train_thread = self.data_thread = None
         self.last_data = self.last_training = 0.
         self.store.set("entries_enabled", False)
-
-    def training_tick(self, allow_start=True):
-        return None
 
     def shutdown(self):
         self.stop.set()

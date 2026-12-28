@@ -3,15 +3,12 @@ import pandas as pd
 from pathlib import Path
 import psutil
 from flask import Flask, jsonify, request, send_from_directory
-from . import loop, readonly
+from . import forecast as forecasting, loop, readonly
 from .candles import day_chart, scalp_trades
 from . import sizing, streak
 from .allocation import BOTS, NAMES, TRADING212_BOTS, allocation, bot_capital, bot_share, validate
 from .broker import Alpaca, BrokerError
 from .store import utcnow
-from .feedback import summary_key
-from .prediction_quality import forecast_quality
-from .prediction_chart import payload as prediction_payload
 from .universe import active_symbols
 from .portfolio import strategy_contexts
 from .decisions import position_context
@@ -22,15 +19,13 @@ from .trend import ALPACA, INVEST
 
 MAX_LOOP_STRATEGIES = 10
 LOOP_BOTS = ("loop",)
-# About 90 sessions of daily candles for the forecast chart.
-DAILY_LOOKBACK_DAYS = 140
 
 
 def create_app(config, store, broker_factory=Alpaca):
     contexts = {cfg.trading_mode: (cfg, state) for cfg, state in strategy_contexts(config, store)}
     parallel = config.trading_mode == "both"
     secondary_cfg, secondary = trading212_context(config) if config.trading212_enabled else (None, None)
-    secondary_daily_cfg, secondary_daily = trading212_context(config, "daily") if config.trading212_enabled else (None, None)
+    secondary_daily = trading212_context(config, "daily")[1] if config.trading212_enabled else None
     secondary_trend = trading212_context(config, "trend")[1] if config.trading212_enabled else None
     secondary_books = {"trend": secondary_trend, "loop": secondary, "daily": secondary_daily} if secondary else {}
 
@@ -84,11 +79,8 @@ def create_app(config, store, broker_factory=Alpaca):
                 "loop": {"entries_enabled": secondary.get("entries_enabled", False), "share": secondary_share("loop"),
                          "ready_problem": secondary_resume_error("loop"), "tests": secondary_loop_tests()},
                 "prediction": {"entries_enabled": secondary_daily.get("entries_enabled", False),
-                    "share": secondary_share("daily"), "min_votes": config.trading212_min_votes,
-                    "training": secondary_daily.get("training", {"status": "waiting for daily data"}),
-                    "training_history": secondary_daily.history("training", 12),
-                    "stocks": secondary_daily.get("stocks", []), "halt": secondary_daily.get("halt"),
-                    "ready_problem": secondary_resume_error("daily")},
+                    "share": secondary_share("daily"), "halt": secondary_daily.get("halt"),
+                    "stocks": secondary_daily.get("stocks", []), "ready_problem": secondary_resume_error("daily")},
                 "execution_policy": "parallel; each listing's own exchange hours; exits remain active when entries are paused",
                 "engine": secondary.get("engine", {"status": "starting"}),
                 "account": secondary.get("account"), "stocks": secondary.get("stocks", []),
@@ -155,28 +147,17 @@ def create_app(config, store, broker_factory=Alpaca):
                  f"{len(versions)} aktive Version(en)" + (f", {green} Werte grün, Kaufsignal heute: {', '.join(buys) or 'keins'}" if versions
                  else " – im Bereich Trading-Loop eine Tageskerzen-Version mit SYMBOL = \"LISTE\" einschalten (z. B. grid_v1)") + detail)
         if "daily" in weighted:
-            symbols = [r["symbol"] for r in daily_rows]
-            models = [secondary_daily.get(f"model:{s}") for s in symbols]
-            trained, eligible = sum(1 for m in models if m), sum(1 for m in models if (m or {}).get("eligible"))
+            made = sum("price" in (r.get("forecast") or {}) for r in daily_rows)
             pbuys = [r["symbol"] for r in daily_rows if r.get("signal") == "BUY"]
-            rejections = [reason for m in models for reason in ((m or {}).get("validation") or {}).get("reasons", [])]
-            training = secondary_daily.get("training") or {}
-            failed_training = training.get("status") in {"failed", "worker failed", "resource limit reached", "partial failure"}
-            research = config.trading212_research_trades and config.trading212_paper
-            rule = ("auf dem Demokonto dürfen auch ungeprüfte Modelle bei Mehrheit kaufen (Forschungs-Trades)" if research
-                    else "nur diese dürfen kaufen")
-            step("Prognose-Modelle", False if failed_training else True if eligible or (research and trained) else None,
-                 f"{trained}/{len(symbols)} trainiert, {eligible} bestehen die Prüfung ({rule}), Kaufsignal heute: {', '.join(pbuys) or 'keins'}"
-                 + (f" · Training: {training['status']}: {training.get('message') or next(iter(training.get('errors', {}).values()), '')}" if failed_training else "")
-                 + (" · " + "; ".join(list(dict.fromkeys(rejections))[:3]) if rejections else
-                    " · Prüfdetails erscheinen nach dem nächsten Training" if trained and not eligible else ""))
+            step("Prognosen", True if made else None,
+                 f"{made} von {len(daily_rows)} Werten, Kaufsignal heute: {', '.join(pbuys) or 'keins'}")
         active = {mode: secondary_books[mode].get("entries_enabled", False) for mode in secondary_books if mode in weighted}
         step("Einstiege eingeschaltet", any(active.values()),
              ", ".join(f"{NAMES[mode]} {'an' if on else 'aus'}" for mode, on in active.items()) or "alle Bots haben Gewichtung 0")
         if weighted & {"loop", "daily"}:
             reasons = [r.get("reason") or "" for r in [*loop_rows, *daily_rows]
                        if r.get("signal") == "BUY" and r.get("strategy", "loop") in weighted]
-            closed = any("closed" in r for r in reasons)
+            closed = any("Börse geschlossen" in r for r in reasons)
             step("Börse geöffnet (Mo–Fr ca. 09:05–17:00 Uhr deutscher Zeit)", None if not reasons else not closed,
                  "kein Kaufsignal, das gerade warten müsste" if not reasons else ("Kaufsignal wartet auf die Börsenöffnung" if closed
                  else "; ".join(dict.fromkeys(r[:120] for r in reasons))[:300]))
@@ -379,34 +360,14 @@ def create_app(config, store, broker_factory=Alpaca):
             return jsonify(error="days must be 1 to 30"), 400
         return jsonify(readonly.trades(store, int(days), secondary=secondary))
 
-    @app.get("/api/predictions/<symbol>")
-    def predictions(symbol):
-        """Candles plus every model's recorded forecast and the observed outcome."""
-        selected = request.args.get("strategy", "daily")
-        if not loop.STOCK.fullmatch(symbol):
-            return jsonify(error="Invalid stock symbol"), 400
-        if selected != "daily" or selected not in contexts:
-            return jsonify(error="Forecast charts exist for the Prediction-Bot only"), 400
-        cfg, state = contexts[selected]
-        if symbol not in {*active_symbols(cfg, state), *state.get("monitor_symbols", [])}:
-            return jsonify(error="Stock is not monitored by this bot"), 404
-        now = pd.Timestamp.now(tz="UTC")
-        cached = state.get(f"prediction_bars:{symbol}")
-        if cached and (now - pd.Timestamp(cached["at"])).total_seconds() <= 1800:
-            frame = pd.DataFrame(cached["bars"]).set_index("at") if cached["bars"] else None
-            if frame is not None:
-                frame.index = pd.to_datetime(frame.index, utc=True)
-        else:
-            if not cfg.configured:
-                return jsonify(error="Configure Alpaca first"), 409
-            try:
-                frame = broker_factory(cfg).multi_bars([symbol], "1Day", now - pd.Timedelta(days=DAILY_LOOKBACK_DAYS), end=now).get(symbol)
-            except (BrokerError, ValueError, KeyError):
-                return jsonify(error="Price data unavailable; will retry"), 502
-            rows = [] if frame is None else [{"at": at.isoformat(), **{k: float(row[k]) for k in ("open", "high", "low", "close")}}
-                                             for at, row in frame.iterrows()]
-            state.set(f"prediction_bars:{symbol}", {"at": now.isoformat(), "bars": rows})
-        return jsonify(prediction_payload(cfg, state, symbol, frame, selected, now))
+    @app.get("/api/predictions/<broker>/<symbol>")
+    def prediction_chart(broker, symbol):
+        """Candles and past forecasts of one stock, as the last forecast stored them."""
+        state = secondary_daily if broker == "trading212" else contexts["daily"][1] if broker == "alpaca" and "daily" in contexts else None
+        if state is None or not loop.INSTRUMENT.fullmatch(symbol):
+            return jsonify(error="Unknown forecast chart"), 404
+        chart = state.get(f"prediction_chart:{symbol}")
+        return jsonify(chart) if chart else (jsonify(error="Noch keine Prognose für diese Aktie"), 404)
 
     @app.get("/api/loop/chart/<symbol>")
     def loop_chart(symbol):
@@ -467,13 +428,9 @@ def create_app(config, store, broker_factory=Alpaca):
             forecast = state_store.get(f"forecast:{symbol}")
             if forecast and "decision_at" not in forecast:
                 # Old cached HOLDs did not distinguish a neutral outlook from ownership.
-                forecast = {**forecast, "action": "WAIT", "reason": "Waiting for a fresh decision with current position data"}
-            symbols.append({"symbol": symbol, "position": position, "forecast": forecast,
-                            "quality": (forecast_quality(cfg, state_store.get(f"model:{symbol}"), forecast, pd.Timestamp.now(tz="UTC"))
-                                        if forecast and not cfg.loop else None),
-                            "model": state_store.get(f"model:{symbol}"), "candidate": state_store.get(f"candidate:{symbol}"),
-                            "research": state_store.get(f"research:{symbol}"),
-                            "feedback": state_store.get(summary_key(cfg, symbol), {"captured": 0, "pending": 0, "resolved": 0, "excluded": 0, "scores": {}, "latest": []})})
+                forecast = {**forecast, "action": "WAIT", "reason": "Wartet auf die erste Entscheidung mit den aktuellen Beständen"}
+            symbols.append({"symbol": symbol, "position": position, "forecast": forecast, "research": state_store.get(f"research:{symbol}"),
+                            "error": (state_store.get(f"prediction_error:{symbol}") or {}).get("message")})
         rss, cpu, resources_available = 0, None, False
         try:
             process = psutil.Process()
@@ -504,8 +461,7 @@ def create_app(config, store, broker_factory=Alpaca):
                          * (INVEST if c.trend else sizing.settings(c, store)["gross_fraction"]),
                          "cooldown": streak.status(c, st),
                          "halt": st.get("halt") if c.loop or c.trend else None,
-                         "engine": st.get("engine", {"status": "starting"}),
-                         "training": st.get("training", {"status": "waiting"})}
+                         "engine": st.get("engine", {"status": "starting"})}
                         for c, st in sorted(contexts.values(), key=lambda pair: BOTS.index(pair[0].trading_mode))],
             trend=({"alpaca": trend_view(contexts["trend"][1], bot_share(contexts["trend"][0], store), equity),
                     "stop_loss": config.trend_stop_loss, "max_drawdown": config.trend_max_drawdown} if "trend" in contexts else None),
@@ -529,21 +485,21 @@ def create_app(config, store, broker_factory=Alpaca):
             universe=state_store.get("universe", {"symbols": active_symbols(cfg, state_store), "candidates": []}),
             scan_status=state_store.get("scan_status", {"status": "waiting" if cfg.universe_mode == "market" else "watchlist"}),
             entries_enabled=state_store.get("entries_enabled", False), engine=state_store.get("engine", {"status": "starting"}),
-            account=account, training=state_store.get("training", {"status": "waiting for data"}),
+            account=account, model={k: forecasting.MODEL[k] for k in ("version", "horizon", "trained_through")},
             research_status=state_store.get("research_status", {"status": "waiting"}),
             symbols=symbols,
             orders=ledger[:50], events=state_store.history("decision", 30), errors=state_store.history("error", 10),
-            training_history=state_store.history("training", 25), equity=store.history("equity", 100),
-            resources={"process_memory_mb": round(rss / 1024**2, 1), "host_cpu_percent": cpu, "available": resources_available,
-                       "training_memory_mb": cfg.training_memory_mb, "cpu_threads": 2, "gpu_memory_mb": 0},
+            equity=store.history("equity", 100),
+            resources={"process_memory_mb": round(rss / 1024**2, 1), "host_cpu_percent": cpu, "available": resources_available},
             settings={"capital": cfg.sizing_capital(equity), "capital_fraction": cfg.capital_fraction, "capital_cap": cfg.capital,
                 "strategy_capital": cfg.sizing_capital(equity) * cfg.strategy_fraction, "position_fraction": cfg.position_fraction, "gross_fraction": cfg.gross_fraction,
                 "daily_loss": cfg.daily_loss, "stop_loss": cfg.stop_loss, "feed": cfg.feed,
                 "queue_daily_orders": cfg.queue_daily_orders,
-                "retrain_hours": cfg.retrain_hours, "model_max_age_hours": cfg.model_max_age_hours, "validation_bars": cfg.validation_bars,
+                "prediction_min_edge": cfg.prediction_min_edge, "prediction_stop_loss": cfg.prediction_stop_loss,
+                "prediction_error_margin": cfg.prediction_error_margin,
                 "universe_mode": cfg.universe_mode, "scan_candidates": cfg.scan_candidates,
                 "poll_seconds": config.poll_seconds,
-                "cost_bps": cfg.cost_bps, "llm_url": cfg.llm_url, "min_votes": cfg.min_votes,
+                "llm_url": cfg.llm_url,
                 "llm_models": cfg.llm_models, "llm_configured": bool(cfg.llm_key)})
 
     @app.post("/api/control")
@@ -594,14 +550,6 @@ def create_app(config, store, broker_factory=Alpaca):
         elif action == "reset_peak" and selected == "trend":
             for key, value in (("entries_enabled", False), ("halt", None), ("equity_peak", None)):
                 contexts["trend"][1].set(key, value)
-        elif action == "train":
-            if not config.configured and not (selected == "all" and config.trading212_configured):
-                return jsonify(error="Configure a broker/data connection for training"), 409
-            for _, state in targets:
-                state.set("train_requested", True)
-            if selected == "all" and secondary_daily:
-                secondary_daily.set("train_requested", True)
-                secondary.set("retest_requested", True)
         else:
             return jsonify(error="Unknown action"), 400
         store.event("control", {"action": action, "strategy": selected})
@@ -693,9 +641,6 @@ def create_app(config, store, broker_factory=Alpaca):
                 store.event("control", {"broker": "trading212", "action": action})
                 return jsonify(ok=True, warning=f"Trading 212 enabled, but it cannot buy yet: {missing}")
         elif action == "retest":
-            secondary.set("retest_requested", True)
-        elif action == "train":
-            secondary_daily.set("train_requested", True)
             secondary.set("retest_requested", True)
         elif action == "reset_peak":
             for book in targets:

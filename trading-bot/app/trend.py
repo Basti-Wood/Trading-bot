@@ -192,13 +192,9 @@ class TrendEngine:
         self.broker = broker or Alpaca(config)
         self.executor = Executor(config, store, self.broker)
         self.stop = threading.Event()
-        self.trainer = None            # nothing to train
         self.thread, self.next_load = None, 0.
         self.unfit = {}                # fund -> (retry at, why it cannot be bought)
         self.store.set("entries_enabled", False)
-
-    def training_tick(self, allow_start=True):
-        return None
 
     def shutdown(self):
         self.stop.set()

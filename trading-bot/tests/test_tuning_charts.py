@@ -1,19 +1,17 @@
-"""Self-tuning trading-loop (walk-forward), loop candle charts and forecast-versus-reality charts."""
+"""Self-tuning trading-loop (walk-forward) and its candle charts."""
 from dataclasses import replace
 import importlib
 import json
 import sys
-from unittest.mock import Mock, patch
 import unittest
 
 import numpy as np
 import pandas as pd
 
 from app import loop
-from app.feedback import schema
 from app.web import create_app
 from test_loop import PortfolioCase, REAL_STRESSTEST, add_version, make_loop_dir
-from test_system import TempCase, bars
+from test_system import TempCase
 
 TUNED = '''"""tuned: buys every PAUSE bars, holds HALTEN bars."""
 from backtesting import Strategy
@@ -158,55 +156,6 @@ class LoopChartTests(PortfolioCase):
         edited.write_text(edited.read_text(encoding="utf-8") + "\n# PARAMETER ergänzt\n", encoding="utf-8")
         self.assertEqual(loop.retest_targets(self.cfg), ["trend_v1"])
         self.assertEqual(loop.retest_targets(self.cfg, include_changed=True), ["edit_v1", "trend_v1"])
-
-
-class ForecastChartTests(TempCase):
-    def setUp(self):
-        super().setUp()
-        self.cfg = replace(self.cfg, trading_mode="daily")
-        self.frame = bars(120)
-        self.now = self.frame.index[-1] + pd.Timedelta(days=1, hours=16)
-
-    def capture(self, i, status, predictions, outcome=None):
-        record = {"symbol": "SPY", "feed": self.cfg.feed, "feature_schema": schema(self.cfg),
-                  "bar_at": self.frame.index[i].isoformat(), "captured_at": (self.frame.index[i] + pd.Timedelta(hours=22)).isoformat(),
-                  "model_version": "m1", "features": {}, "predictions": predictions}
-        self.store.capture_experience(record)
-        if outcome:
-            row = self.store.experience("SPY", self.cfg.feed, schema(self.cfg), status="pending")[0]
-            self.store.resolve_experience(row["id"], status, outcome)
-
-    def test_each_models_recorded_forecast_and_the_outcome_in_price_terms(self):
-        entry = float(self.frame.open.iloc[101])
-        self.capture(100, "resolved", {"ridge": .01, "extra_trees": -.02, "ensemble": .0},
-                     {"target": .03, "entry": entry, "label_end": self.frame.index[102].isoformat(),
-                      "entry_at": self.frame.index[101].isoformat()})
-        self.capture(119, "pending", {"ridge": .02, "ensemble": .01})
-        self.capture(5, "pending", {"ridge": .5})  # Outside the 90-session window: not drawn.
-        self.store.reserve_order("cid", {"symbol": "SPY", "side": "buy", "filled_qty": "3", "filled_avg_price": "101.5",
-                                         "filled_at": (self.frame.index[110] + pd.Timedelta(hours=15)).isoformat()}, strategy="daily")
-        self.store.reserve_order("other", {"symbol": "QQQ", "side": "buy", "filled_qty": "3", "filled_avg_price": "5"}, strategy="daily")
-        broker = Mock()
-        broker.multi_bars.return_value = {"SPY": self.frame}
-        client = create_app(self.cfg, self.store, broker_factory=lambda cfg: broker).test_client()
-        with patch("app.web.pd.Timestamp.now", return_value=self.now):
-            data = client.get("/api/predictions/SPY?strategy=daily").get_json()
-            self.assertEqual(len(data["bars"]), 90)
-            done, open_ = data["forecasts"]
-            self.assertEqual(done["status"], "resolved")
-            self.assertAlmostEqual(done["models"]["ridge"]["price"], entry * 1.01)
-            self.assertAlmostEqual(done["models"]["extra_trees"]["price"], entry * .98)
-            self.assertAlmostEqual(done["actual"], entry * 1.03)
-            self.assertEqual(pd.Timestamp(done["target_at"]), self.frame.index[102])
-            self.assertEqual(open_["reference"], float(self.frame.close.iloc[119]))
-            self.assertIsNone(open_["target_at"])
-            self.assertEqual([(f["side"], f["price"]) for f in data["fills"]], [("buy", 101.5)])
-            json.dumps(data, allow_nan=False)
-            # Cached for a while: no second broker request.
-            client.get("/api/predictions/SPY?strategy=daily")
-        self.assertEqual(broker.multi_bars.call_count, 1)
-        self.assertEqual(client.get("/api/predictions/QQQ?strategy=daily").status_code, 404)
-        self.assertEqual(client.get("/api/predictions/SPY?strategy=nope").status_code, 400)
 
 
 if __name__ == "__main__":

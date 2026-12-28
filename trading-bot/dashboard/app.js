@@ -5,16 +5,7 @@ const money = (value, currency='USD') => value == null ? '—' : new Intl.Number
 const percent = value => value == null ? '—' : `${value > 0 ? '+' : ''}${(value*100).toFixed(2)}%`;
 const time = value => value ? new Date(value).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '—';
 const signal = value => `<span class="pill ${{BUY:'buy',SELL:'sell',HOLD:'hold',WAIT:'hold',BULLISH:'buy',BEARISH:'sell',NEUTRAL:'hold'}[value] || ''}">${escape(value)}</span>`;
-const outlook = value => signal({BUY:'BULLISH',SELL:'BEARISH',HOLD:'NEUTRAL'}[value] || value || 'UNTRAINED');
-function positionSummary(position) {
-  if(!position) return 'Position data is not available yet.';
-  if(!position.qty) return 'Position: 0 shares. Waiting does not open a position.';
-  const owner=position.owned?'this strategy':position.strategy==='external'?'external account position':`${position.strategy} strategy`;
-  const entry=position.avg_entry_price==null?'':` / average entry ${money(Number(position.avg_entry_price))}`;
-  const pnl=position.unrealized_pl==null?'':` / unrealized ${money(Number(position.unrealized_pl))}`;
-  return `Position: ${position.qty} shares / ${owner}${entry}${pnl}`;
-}
-let state, selected, timer, selectedStrategy='', refreshSerial=0;
+let state, timer, refreshSerial=0;
 function toast(message) { $('toast').textContent=message; $('toast').hidden=false; clearTimeout(timer); timer=setTimeout(()=>$('toast').hidden=true,6500); }
 function drawChart(items) {
   if(items.length<2) { $('chart').textContent='Collecting account snapshots. No simulated returns are displayed.'; return; }
@@ -23,43 +14,14 @@ function drawChart(items) {
   const path=points.map((v,i)=>`${i?'L':'M'}${(i/(points.length-1)*650+60).toFixed(1)},${(145-(v-lo)/range*110).toFixed(1)}`).join(' ');
   $('chart').innerHTML=`<svg viewBox="0 0 730 180" role="img" aria-label="Observed account equity over time"><line class="chart-grid" x1="60" x2="715" y1="35" y2="35"/><line class="chart-grid" x1="60" x2="715" y1="145" y2="145"/><text x="0" y="39">${escape(money(hi))}</text><text x="0" y="149">${escape(money(lo))}</text><path class="chart-line" d="${path}"/></svg>`;
 }
-function renderModels() {
-  const item=state.symbols.find(x=>x.symbol===selected) || state.symbols[0];
-  if(!item) {
-    $('symbols').innerHTML='';
-    $('verdict').textContent='Waiting for a complete market scan and a qualified shortlist.';
-    for(const id of ['model-cards','news','decisions','validation','feedback-progress','feedback-scores','feedback-latest']) $(id).innerHTML='';
-    $('feedback-note').textContent='Training begins after stocks qualify for the shortlist.';
-    return;
-  }
-  selected=item.symbol;
-  $('symbols').innerHTML=state.symbols.map(x=>`<button data-symbol="${escape(x.symbol)}" class="${x.symbol===selected?'active':''}" aria-pressed="${x.symbol===selected}">${escape(x.symbol)}</button>`).join('');
-  const f=item.forecast, r=item.research;
-  const votes=Object.values(f?.votes || {}), agreeing=Math.max(votes.filter(v=>v==='BUY').length, votes.filter(v=>v==='SELL').length);
-  $('verdict').innerHTML=f ? `<div><span class="small muted">DECISION </span>${signal(f.action)}<h3>${escape(selected)} · ${votes.length ? `${agreeing} / ${votes.length} votes agree (${state.settings.min_votes} needed)` : `${escape(f.agreement)} / 3 forecast votes`}</h3><span class="small muted">Median forecast return ${percent(f.expected_return)} · indicative price ${money(f.last_close*(1+f.expected_return))} on latest completed close ${money(f.last_close)}</span></div><p>${escape(f.reason)}</p>` : `<div>${signal('WAITING')}<h3>${escape(selected)} is waiting for its first trained model.</h3></div><p>Training starts when Alpaca credentials and sufficient history are available.</p>`;
-  $('verdict').insertAdjacentHTML('beforeend', `<div class="holding-context small muted">${escape(positionSummary(item.position))}</div>`);
-  $('model-cards').innerHTML=(f?.models || [{name:'Ridge regression'},{name:'Extra Trees'},{name:'Histogram gradient boosting'}]).map((m,i)=>`<article class="model-card"><div class="top"><span class="number">FORECAST / 0${i+1}</span>${outlook(m.signal)}</div><h3>${escape(m.name)}</h3><div class="prediction ${(m.signal||'').toLowerCase()}">${percent(m.expected_return)}</div><span class="small muted">${escape(f?.horizon || "Waiting for a forecast")}</span><div class="drivers">${(m.drivers||[]).map(d=>`<div class="driver"><span>${escape((state.trading_mode==='daytrade'?d.feature.replace(/(\d+)d/g,'$1 bars'):d.feature).replaceAll('_',' '))}</span><span>${percent(d.impact)} impact</span></div>`).join('') || '<p class="small muted">Feature sensitivities appear after training.</p>'}</div><p class="small muted">${m.validation ? `Holdout net ${percent(m.validation.net_return)} · ${m.validation.active_days} active days` : 'No validation results yet'}</p></article>`).join('');
-  const opinions=r?.opinions || [];
-  $('model-cards').innerHTML += opinions.length ? opinions.map(o=>`<article class="model-card llm"><div><div class="top"><span class="number">NEWS ANALYST / FREELLM</span>${outlook(o.action)}</div><h3>${escape(o.model)}</h3><p class="small muted">Self-assessed confidence ${Math.round(o.confidence*100)}% · ${time(r.at)}</p><span class="small muted">Source IDs: ${o.source_ids.map(escape).join(', ') || 'none'}</span></div><div class="llm-rationale">${escape(o.rationale)}</div></article>`).join('') : `<article class="model-card llm"><div><span class="number">NEWS ANALYST / FREELLM</span><h3>Waiting for an independent opinion</h3></div><p class="muted">${escape(r?.message || state.research_status.status)}. Llama is asked separately for each stock each day and counts as the fourth vote; neutral or unavailable news abstains, so all three prediction models must then agree.</p></article>`;
-  $('news').className='news-list';
-  $('news').innerHTML=(r?.sources||[]).map(n=>{let url;try{url=new URL(n.url);}catch{return '';}return ['https:','http:'].includes(url.protocol)?`<div class="news-item"><a href="${escape(url.href)}" target="_blank" rel="noopener noreferrer">${n.id}. ${escape(n.title)} ↗</a><small>${escape(n.provider)} · ${time(n.published_at)}</small></div>`:'';}).join('') || '<p class="empty">No recent news sources available.</p>';
-  $('decisions').innerHTML=state.events.filter(e=>e.symbol===selected).slice(0,8).map(e=>`<div class="timeline-item">${signal(e.action)} <time>${time(e.at)}</time><p>${escape(e.reason)}</p></div>`).join('') || '<p class="empty">No decisions recorded for this symbol.</p>';
-  const m=item.model?.metrics;
-  $('validation').innerHTML=[['Forecast holdout net',percent(m?.net_return)],['Maximum drawdown',percent(m?.max_drawdown)],['Buy & hold benchmark',percent(m?.benchmark_return)],['Trading eligibility',item.model ? item.model.eligible?'Passed':'Research only':'Untrained']].map(([k,v])=>`<div><span>${k}</span><strong>${escape(v)}</strong></div>`).join('');
-  const feedback=item.feedback || {}, active=item.model?.feedback, candidate=item.candidate?.feedback;
-  $('feedback-progress').innerHTML=[['Awaiting outcomes',feedback.pending||0],['Resolved examples',feedback.resolved||0],['Used by current model',active?.train_rows||0],['Used by latest candidate',candidate?.train_rows||0]].map(([k,v])=>`<div><span>${k}</span><strong>${escape(v)}</strong></div>`).join('');
-  $('feedback-note').textContent=`${feedback.captured||0} forecasts recorded · ${feedback.excluded||0} excluded. ${candidate?.validation_rows||0} recent examples reserved for validation, ${candidate?.purged_rows||0} excluded at the split boundary. Resolved examples enter fitting after they pass beyond the latest ${state.settings.validation_bars} ${state.trading_mode==='daytrade'?'five-minute bars':'sessions'} and the boundary gap. A candidate must pass validation before replacing the current model.`;
-  const names={ridge:'Ridge regression',extra_trees:'Extra Trees',hist_gradient:'Histogram gradient boosting',ensemble:'Forecast ensemble'};
-  $('feedback-scores').innerHTML=Object.entries(feedback.scores||{}).map(([id,s])=>`<tr><td>${escape(names[id]||id)}</td><td>${escape(s.observations)}</td><td>${(s.mae*100).toFixed(3)} percentage points</td><td>${(s.direction_accuracy*100).toFixed(1)}%</td></tr>`).join('') || '<tr><td colspan="4" class="empty">Scores appear after the forecast horizon completes.</td></tr>';
-  $('feedback-latest').innerHTML=(feedback.latest||[]).map(e=>`<div class="log-row"><time>${time(e.bar_at)}</time><span>Predicted ${percent(e.expected_return)} · observed ${percent(e.actual_return)} · model ${escape(e.model_version)}</span></div>`).join('');
-}
-const BOT_TEXT={trend:'Hält den S&P 500 und den Nasdaq 100, solange sie über ihrem 200-Tage-Schnitt liegen, sonst Bargeld. Dieselbe Regel läuft auf Trading 212.',daily:'Drei Prognose-Modelle plus eine News-Stimme pro Aktie.',loop:'Tageskerzen: wählt pro Aktie die beste grüne aktive Version nach Rendite, dann Drawdown.',scalp:'Viele kurze Trades den ganzen Tag auf liquiden Aktien; kauft nur, was im Morgen-Test nach Kosten Gewinn gemacht hat.'};
+const BOT_TEXT={trend:'Hält den S&P 500 und den Nasdaq 100, solange sie über ihrem 200-Tage-Schnitt liegen, sonst Bargeld. Dieselbe Regel läuft auf Trading 212.',daily:'Schätzt den Kurs jeder Aktie in fünf Handelstagen und kauft die, die besser laufen sollen als der Markt. Dasselbe Modell läuft auf Trading 212.',loop:'Tageskerzen: wählt pro Aktie die beste grüne aktive Version nach Rendite, dann Drawdown.',scalp:'Viele kurze Trades den ganzen Tag auf liquiden Aktien; kauft nur, was im Morgen-Test nach Kosten Gewinn gemacht hat.'};
 const BOT_NAMES={trend:'Trend-Bot',daily:'Prediction-Bot',loop:'Trading-Loop',scalp:'Scalper'};
+const BOT_SECTION={trend:'trend',daily:'prediction',loop:'loop',scalp:'scalper'};
 const allocBots=()=>(state?.strategies||[]).map(st=>st.id).filter(id=>id in BOT_NAMES);
 const pct = value => value == null ? '—' : `${value > 0 ? '+' : ''}${Number(value).toFixed(1)} %`;
 let allocDirty=false;
 function traderCards(s) {
-  const bots=(s.strategies||[]).map(st=>`<article class="panel trader-card"><div class="top section-title"><span class="number">${escape(st.name.toUpperCase())}</span><span class="pill">${st.halt?'DRAWDOWN-STOPP':st.entries_enabled?'EINSTIEGE AN':'PAUSIERT'}</span></div><span class="amount">${money(st.capital_ceiling)}</span><span class="small muted">Gewichtung ${st.weight ?? '—'} · ${Math.round(st.capital_fraction*100)} % vom Bot-Budget · investiert höchstens ${money(st.gross_ceiling)}</span><p class="small muted">${escape(BOT_TEXT[st.id]||'')}</p>${st.cooldown?.active?`<p class="small sell">${escape(st.cooldown.reason)}</p>`:st.cooldown?.losses?`<p class="small muted">${st.cooldown.losses} Verlust-Trade(s) in Folge (Pause ab ${st.cooldown.limit})</p>`:''}<span class="small muted ${st.engine.status==='error'?'sell':''}">${escape(st.engine.status==='error'?'Fehler: '+(st.engine.message||''):st.engine.status)}${!['loop','trend'].includes(st.id)?` / Training: ${escape(st.training.status)}${st.training.message?` <span class="muted">(${escape(st.training.message)})</span>`:''}`:''}</span><div class="strategy-actions">${st.id==='trend'?'<a class="button" href="#trend">Trend-Bot ansehen</a>':st.id==='scalp'?'<a class="button" href="#scalper">Scalper ansehen</a>':st.id.startsWith('loop')?'<a class="button" href="#loop">Strategien</a>':`<button data-view="${escape(st.id)}" aria-pressed="${st.id===selectedStrategy}">${st.id===selectedStrategy?'Prognosen sichtbar':'Prognosen ansehen'}</button>`}<button data-strategy="${escape(st.id)}" data-action="${st.entries_enabled?'pause':'resume'}" ${!s.configured?'disabled':''}>${st.entries_enabled?'Einstiege pausieren':'Einstiege einschalten'}</button></div></article>`);
+  const bots=(s.strategies||[]).map(st=>`<article class="panel trader-card"><div class="top section-title"><span class="number">${escape(st.name.toUpperCase())}</span><span class="pill">${st.halt?'DRAWDOWN-STOPP':st.entries_enabled?'EINSTIEGE AN':'PAUSIERT'}</span></div><span class="amount">${money(st.capital_ceiling)}</span><span class="small muted">Gewichtung ${st.weight ?? '—'} · ${Math.round(st.capital_fraction*100)} % vom Bot-Budget · investiert höchstens ${money(st.gross_ceiling)}</span><p class="small muted">${escape(BOT_TEXT[st.id]||'')}</p>${st.cooldown?.active?`<p class="small sell">${escape(st.cooldown.reason)}</p>`:st.cooldown?.losses?`<p class="small muted">${st.cooldown.losses} Verlust-Trade(s) in Folge (Pause ab ${st.cooldown.limit})</p>`:''}<span class="small muted ${st.engine.status==='error'?'sell':''}">${escape(st.engine.status==='error'?'Fehler: '+(st.engine.message||''):st.engine.status)}</span><div class="strategy-actions"><a class="button" href="#${BOT_SECTION[st.id]}">Ansehen</a><button data-strategy="${escape(st.id)}" data-action="${st.entries_enabled?'pause':'resume'}" ${!s.configured?'disabled':''}>${st.entries_enabled?'Einstiege pausieren':'Einstiege einschalten'}</button></div></article>`);
   $('strategy-cards').innerHTML=bots.join('');
 }
 function allocationValues() {
@@ -102,25 +64,26 @@ function renderAllocation(s) {
     s.allocation.saved_at?`Gespeichert ${time(s.allocation.saved_at)}`:'Standardwerte aus .env';
   allocationPreview();
 }
-const TREND_BROKERS={alpaca:'Alpaca',trading212:'Trading 212'};
+const BROKERS={alpaca:'Alpaca',trading212:'Trading 212'};
+const brokerStates=views=>views.map(b=>`${BROKERS[b.id]}: ${b.view.halt?'DRAWDOWN-STOPP':b.view.entries_enabled?'AN':'PAUSIERT'}`).join(' · ');
+const brokerButtons=(views,bot)=>views.map(b=>`<button type="button" data-broker="${b.id}" data-bot="${bot}" data-action="${b.view.halt?'reset_peak':b.view.entries_enabled?'pause':'resume'}">${BROKERS[b.id]}: ${b.view.halt?'Höchststand zurücksetzen':b.view.entries_enabled?'Einstiege pausieren':'Einstiege einschalten'}</button>`).join('');
 const trendViews=s=>[{id:'alpaca',view:s.trend?.alpaca,price:'USD',account:'USD'},
   {id:'trading212',view:s.trading212?.enabled?s.trading212.trend:null,price:'EUR',account:s.trading212?.account?.currency||'EUR'}].filter(b=>b.view);
 const shortDay=d=>d?d.split('-').reverse().slice(0,2).join('.')+'.':'—';
 function renderTrend(s) {
   const views=trendViews(s), always=s.allocation?.trend_filter===false; $('trend').hidden=!views.length; if(!views.length) return;
-  $('trend-state').textContent=views.map(b=>`${TREND_BROKERS[b.id]}: ${b.view.halt?'DRAWDOWN-STOPP':b.view.entries_enabled?'AN':'PAUSIERT'}`).join(' · ');
+  $('trend-state').textContent=brokerStates(views);
   const t=s.trend||{};
   $('trend-note').textContent=(always?'Die Trendregel ist aus: Der Bot hält immer beide Fonds, je zur Hälfte. ':
     'Steigt der Schlusskurs mehr als 2 % über den Durchschnitt der letzten 200 Handelstage, kauft der Bot am nächsten Handelstag einen Fonds auf diesen Index. Fällt er mehr als 2 % darunter, verkauft er und wartet in bar. Dazwischen ändert sich nichts, im Schnitt sind das rund vier Käufe und Verkäufe im Jahr. ')+
     `Notbremsen: Stop-Loss ${pct100(t.stop_loss)} % unter jedem Kaufkurs (liegt beim Broker), und bei ${pct100(t.max_drawdown)} % Verlust seit dem Höchststand des Kontos verkauft der Bot alles.`;
   const halted=views.filter(b=>b.view.halt);
   $('trend-halt').hidden=!halted.length;
-  $('trend-halt').textContent=halted.map(b=>`${TREND_BROKERS[b.id]}: Kontowert ${Number(b.view.halt.drawdown).toFixed(1)} % unter dem Höchststand (Grenze ${b.view.halt.limit} %, ${time(b.view.halt.at)}). Der Trend-Bot verkauft seine Fonds und kauft nichts mehr. Zurücksetzen startet die Messung neu; Einstiege schaltest du danach selbst wieder ein.`).join(' ');
-  $('trend-actions').innerHTML=views.map(b=>b.view.halt?`<button type="button" data-trend="reset_peak" data-broker="${b.id}">${TREND_BROKERS[b.id]}: Höchststand zurücksetzen</button>`:
-    `<button type="button" data-trend="${b.view.entries_enabled?'pause':'resume'}" data-broker="${b.id}">${TREND_BROKERS[b.id]}: Einstiege ${b.view.entries_enabled?'pausieren':'einschalten'}</button>`).join('');
+  $('trend-halt').textContent=halted.map(b=>`${BROKERS[b.id]}: Kontowert ${Number(b.view.halt.drawdown).toFixed(1)} % unter dem Höchststand (Grenze ${b.view.halt.limit} %, ${time(b.view.halt.at)}). Der Trend-Bot verkauft seine Fonds und kauft nichts mehr. Zurücksetzen startet die Messung neu; Einstiege schaltest du danach selbst wieder ein.`).join(' ');
+  $('trend-actions').innerHTML=brokerButtons(views,'trend');
   $('trend-rows').innerHTML=views.flatMap(b=>(b.view.rows||[]).map(r=>{
     const trend=r.up===true?'<b class="buy">▲ aufwärts</b>':r.up===false?'<b class="sell">▼ abwärts</b>':'<b class="hold">unklar</b>';
-    return `<tr><td><small>${TREND_BROKERS[b.id]}</small><br>${escape(r.index)}<br><small class="muted">Signal: ${escape(r.fund||'—')}</small></td><td>${trend}<br><small class="muted">${r.since?`seit ${shortDay(r.since)}`:''}</small></td><td>${money(r.close,b.price)}<br><small class="muted">${shortDay(r.bar_day)} · ${percent(r.distance)} zum Schnitt</small></td><td>${money(r.buy_above,b.price)}<br>${money(r.sell_below,b.price)}</td><td>${r.held?.length?escape(r.held.join(', ')):'keine'}<br><small class="muted">${money(r.value,b.account)} von ${money(r.slot,b.account)}</small></td><td>${signal(r.action||'WAIT')}<br><small class="muted">${escape(r.reason||'')}</small></td></tr>`;})).join('')||
+    return `<tr><td><small>${BROKERS[b.id]}</small><br>${escape(r.index)}<br><small class="muted">Signal: ${escape(r.fund||'—')}</small></td><td>${trend}<br><small class="muted">${r.since?`seit ${shortDay(r.since)}`:''}</small></td><td>${money(r.close,b.price)}<br><small class="muted">${shortDay(r.bar_day)} · ${percent(r.distance)} zum Schnitt</small></td><td>${money(r.buy_above,b.price)}<br>${money(r.sell_below,b.price)}</td><td>${r.held?.length?escape(r.held.join(', ')):'keine'}<br><small class="muted">${money(r.value,b.account)} von ${money(r.slot,b.account)}</small></td><td>${signal(r.action||'WAIT')}<br><small class="muted">${escape(r.reason||'')}</small></td></tr>`;})).join('')||
     '<tr><td colspan="6" class="empty">Wartet auf die ersten Tageskerzen (Broker-Schlüssel in .env nötig).</td></tr>';
   renderTrendChart(views);
 }
@@ -129,7 +92,7 @@ async function renderTrendChart(views) {
   const charts=views.flatMap(b=>(b.view.rows||[]).filter(r=>r.close).map(r=>`${b.id}|${r.index}`));
   if(!charts.length) return;
   if(!charts.includes(trendChart)) {trendChart=charts[0];trendFetched=0;}
-  $('trend-chart-tabs').innerHTML=charts.map(x=>{const [broker,index]=x.split('|');return `<button data-trend-chart="${escape(x)}" class="${x===trendChart?'active':''}" aria-pressed="${x===trendChart}">${escape(index)} · ${TREND_BROKERS[broker]}</button>`;}).join('');
+  $('trend-chart-tabs').innerHTML=charts.map(x=>{const [broker,index]=x.split('|');return `<button data-trend-chart="${escape(x)}" class="${x===trendChart?'active':''}" aria-pressed="${x===trendChart}">${escape(index)} · ${BROKERS[broker]}</button>`;}).join('');
   if(Date.now()-trendFetched<300000) return;
   trendFetched=Date.now();
   const serial=++trendSerial, [broker,index]=trendChart.split('|');
@@ -150,9 +113,9 @@ function drawTrendChart(d) {
   $('trend-chart').innerHTML=candleSvg({bars,lines,currency:d.currency,label:`Tageskerzen ${d.fund} mit 200-Tage-Schnitt, Kauf- und Verkaufsgrenze`,time:x=>x,tick:shortDay});
 }
 $('trend-chart-tabs').addEventListener('click',e=>{const b=e.target.closest('[data-trend-chart]');if(b&&state){trendChart=b.dataset.trendChart;trendFetched=0;renderTrendChart(trendViews(state));}});
-$('trend-actions').addEventListener('click',e=>{const b=e.target.closest('[data-trend]');if(!b) return;
-  if(b.dataset.trend==='reset_peak'&&!confirm('Höchststand zurücksetzen? Die Messung beginnt dann beim aktuellen Kontowert neu, und Einstiege bleiben aus, bis du sie einschaltest.')) return;
-  (b.dataset.broker==='trading212'?trading212Control:control)(b.dataset.trend,'trend');});
+for(const id of ['trend-actions','prediction-actions']) $(id).addEventListener('click',e=>{const b=e.target.closest('[data-action]');if(!b) return;
+  if(b.dataset.action==='reset_peak'&&!confirm('Höchststand zurücksetzen? Die Messung beginnt dann beim aktuellen Kontowert neu, und Einstiege bleiben aus, bis du sie einschaltest.')) return;
+  (b.dataset.broker==='trading212'?trading212Control:control)(b.dataset.action,b.dataset.bot);});
 const LOOP_STATUS={bereit:['BEREIT','buy'],gruen:['GRÜN','buy'],rot:['ROT','sell'],geaendert:['GEÄNDERT','hold'],veraltet:['NEU TESTEN','hold'],ungetestet:['UNGETESTET','hold'],nicht_handelbar:['NICHT HANDELBAR','hold']};
 function renderLoop(s) {
   const l=s.loop; $('loop').hidden=!l; if(!l) return;
@@ -180,16 +143,11 @@ async function api(path, body) {
   return result;
 }
 function render(s) {
-  state=s; selectedStrategy=s.trading_mode; selected ||= s.symbols[0]?.symbol;
+  state=s;
   const parallel=s.portfolio_mode==='both', strategies=s.strategies||[];
   $('bots').hidden=!parallel;
   if(parallel) { traderCards(s); renderAllocation(s); }
-  renderTrend(s); renderLoop(s); renderNewsReport(s);
-  const universe=s.universe||{};
-  $('strategy-label').textContent='DAILY';
-  $('strategy-summary').textContent=`Daily forecasts. New regular-session entries: 09:35-09:59 New York time. ${s.settings.queue_daily_orders?'When closed, limit orders may queue for the next regular session and can fill from its open.':'Closed-market queuing is disabled.'}`;
-  $('scan-summary').textContent=s.settings.universe_mode==='market'?`${s.scan_status.status} / ${universe.total_assets||0} tradable listed assets / ${universe.covered||0} with snapshots / ${universe.qualified||0} passed filters / ${(universe.symbols||[]).length} shortlisted / ${time(universe.at)}${s.scan_status.message?' / '+s.scan_status.message:''}`:`Fixed watchlist / ${s.symbols.length} symbols`;
-  $('scan-candidates').innerHTML=(universe.candidates||[]).map(c=>{const f=s.symbols.find(x=>x.symbol===c.symbol)?.forecast;return `<tr><td>${escape(c.symbol)}</td><td>${money(c.price)}</td><td>${percent(c.change)}</td><td>${money(c.dollar_volume)}</td><td>${percent(f?.expected_return)}</td><td>${signal(f?.action||'UNTRAINED')}</td></tr>`;}).join('') || '<tr><td colspan="6" class="empty">No market candidates available yet.</td></tr>';
+  renderTrend(s); renderPrediction(s); renderLoop(s); renderNewsReport(s);
   $('connection').textContent=(parallel?s.portfolio_engine?.status||s.engine.status:s.engine.status).toUpperCase();
   $('side-mode').textContent=`${s.mode.toUpperCase()} TRADING`; $('mode-label').textContent=s.mode.toUpperCase();
   $('equity').textContent=money(s.account?.equity); $('pnl').textContent=money(s.account?.daily_pnl);
@@ -197,24 +155,18 @@ function render(s) {
   $('capital').textContent=money(s.settings.capital); $('allocation').textContent=`${Math.round(s.settings.capital_fraction*100)}% of equity${s.settings.capital_cap?` (cap ${money(s.settings.capital_cap)})`:''} · ${Math.round(s.settings.position_fraction*100)}% per position · ${Math.round(s.settings.gross_fraction*100)}% max gross`;
   $('entry-state').textContent=parallel?`${strategies.filter(x=>x.entries_enabled).length} / ${strategies.length} enabled`:s.entries_enabled?'Enabled':'Paused';
   $('toggle').textContent=parallel?(s.any_entries_enabled?'Alle Bots pausieren':'Alle Bots einschalten'):(s.entries_enabled?'Pause entries':`Enable ${s.mode} entries`); $('toggle').disabled=!s.configured&&!s.trading212?.configured;
-  $('train').disabled=!s.configured||['running','starting'].includes(s.training.status);
   $('notice').textContent=!s.configured?(s.trading212?.configured?'Alpaca setup pending; Trading 212 runs independently. See its status below.':'Setup needed: add broker keys and a dashboard password, then restart.'):s.account?.loss_halt?'Daily loss limit reached. New entries are disabled; protective exits remain active.':`${(parallel?s.portfolio_engine?.message:null) || s.engine.message || s.engine.status} · Alpaca (US): ${s.settings.feed.toUpperCase()} data, ${s.account?.market_open?'market open':'market closed'}${s.trading212?.enabled?` · Trading 212: ${s.trading212.entries_enabled?'entries on':'paused'}${s.trading212.ready_problem?' – '+s.trading212.ready_problem:` – ${s.trading212.engine?.message||s.trading212.engine?.status||''}`}`:''}`;
   $('memory').textContent=s.resources.available===false?'Telemetry unavailable':`${s.resources.process_memory_mb.toFixed(0)} MB / 6 GB`; $('memory-bar').value=s.resources.process_memory_mb;
-  $('train-memory').textContent=`${(s.resources.training_memory_mb/1024).toFixed(1)} GB`;
-  $('training-status').textContent=`${s.training.status}${s.training.symbol?' · '+s.training.symbol:''}${s.training.model?' / '+s.training.model:''}`;
-  $('training-log').innerHTML=s.training_history.slice(0,12).map(e=>`<div class="log-row"><time>${time(e.at)}</time><span>${escape(e.symbol||'')} ${escape(e.model||'')} · ${escape(e.message)}</span></div>`).join('');
   $('orders').innerHTML=s.orders.map(o=>`<tr><td>${time(o.at)}</td><td><small>${o.broker==='trading212'?'Trading 212':'Alpaca'}</small><br>${escape(o.symbol)}</td><td>${escape(o.strategy||'daily')}</td><td>${signal(o.side.toUpperCase())}</td><td>${escape(o.qty)}</td><td>${escape(o.filled_qty??'—')}</td><td>${o.filled_avg_price?money(Number(o.filled_avg_price),o.currency||'USD'):'—'}</td><td>${escape(o.status)}${o.queued_for_open?`<br><small>Queued for ${escape(o.session)} / limit ${money(Number(o.limit_price),o.currency||'USD')}</small>`:o.limit_price?`<br><small>Limit ${money(Number(o.limit_price),o.currency||'USD')}</small>`:''}</td></tr>`).join('') || '<tr><td colspan="8" class="empty">No orders submitted.</td></tr>';
   $('positions').innerHTML=(s.account?.positions||[]).map(p=>`<div class="position"><b>${escape(p.symbol)}${p.strategy?` / ${escape(p.strategy)}`:''}</b><span>${escape(p.qty)} shares</span><span>${money(Number(p.market_value))}</span><span>${money(Number(p.unrealized_pl))} unrealized</span></div>`).join('') || 'No open positions.';
   $('updated').textContent=`LAST UPDATED ${time(s.at)}`;
   renderMoney(s); renderTrading212(s); renderScalper(s); renderReadonly(s.readonly);
-  drawChart(s.equity); renderModels(); renderForecast(); if(s.loop) renderLoopChart(s);
+  drawChart(s.equity); if(s.loop) renderLoopChart(s);
 }
-async function refresh() {const serial=++refreshSerial;try{const r=await fetch('/api/state'+(selectedStrategy?'?strategy='+encodeURIComponent(selectedStrategy):''));if(!r.ok)throw Error(`Dashboard request failed (${r.status})`);const snapshot=await r.json();if(serial===refreshSerial)render(snapshot);}catch(e){$('connection').textContent='OFFLINE';$('notice').textContent=e.message+' · displayed information may be stale.';}}
-async function control(action,strategy='all') {try{const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json','X-Bot-Control':'dashboard'},body:JSON.stringify({action,strategy})});const body=await r.json();if(!r.ok)throw Error(body.error||'Action failed');toast(body.warning||(action==='train'?'Retraining queued.':'Entry setting saved.'));await refresh();}catch(e){toast(e.message);}}
+async function refresh() {const serial=++refreshSerial;try{const r=await fetch('/api/state');if(!r.ok)throw Error(`Dashboard request failed (${r.status})`);const snapshot=await r.json();if(serial===refreshSerial)render(snapshot);}catch(e){$('connection').textContent='OFFLINE';$('notice').textContent=e.message+' · displayed information may be stale.';}}
+async function control(action,strategy='all') {try{const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json','X-Bot-Control':'dashboard'},body:JSON.stringify({action,strategy})});const body=await r.json();if(!r.ok)throw Error(body.error||'Action failed');toast(body.warning||'Entry setting saved.');await refresh();}catch(e){toast(e.message);}}
 $('toggle').addEventListener('click',()=>control((state.portfolio_mode==='both'?state.any_entries_enabled:state.entries_enabled)?'pause':'resume'));
-$('train').addEventListener('click',()=>control('train',selectedStrategy||'all'));
-$('symbols').addEventListener('click',e=>{const b=e.target.closest('[data-symbol]');if(b){selected=b.dataset.symbol;renderModels();renderForecast();}});
-$('strategy-cards').addEventListener('click',e=>{const view=e.target.closest('[data-view]'), toggle=e.target.closest('[data-strategy]');if(view){selectedStrategy=view.dataset.view;selected=null;refresh();}else if(toggle){control(toggle.dataset.action,toggle.dataset.strategy);}});
+$('strategy-cards').addEventListener('click',e=>{const b=e.target.closest('[data-strategy]');if(b) control(b.dataset.action,b.dataset.strategy);});
 $('allocation-form').addEventListener('input',()=>{allocDirty=true;allocationPreview();});
 $('alloc-reset').addEventListener('click',()=>{if(state?.allocation){fillAllocation(state.allocation);allocationPreview();}});
 $('allocation-form').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/allocation',allocationValues());allocDirty=false;toast('Budget und Gewichtung gespeichert. Gilt ab der nächsten Order.');await refresh();}catch(err){toast(err.message);}});
@@ -233,7 +185,6 @@ function renderNewsReport(s) {
 const PALETTE=['#6ca5da','#b69ad7','#d39462','#83b9a3','#c4a572','#df8d81','#9fc7c0','#e1a7c4'];
 // The page's CSP forbids inline style attributes; SVG fill is a presentation attribute.
 const swatch=color=>`<svg class="swatch" viewBox="0 0 14 4" aria-hidden="true"><rect width="14" height="4" rx="2" fill="${escape(color)}"/></svg>`;
-const MODEL_COLORS={ridge:'#6ca5da',extra_trees:'#b69ad7',hist_gradient:'#d39462',ensemble:'#e5cb86',actual:'#f4f7f4'};
 // Shared candlestick renderer: bars by index (no weekend/overnight gaps), optional lines, markers and a lower pane.
 function candleSvg(o) {
   const bars=o.bars, n=bars.length+(o.extra||0), lines=o.lines||[], markers=o.markers||[];
@@ -247,7 +198,7 @@ function candleSvg(o) {
   let svg=`<svg viewBox="0 0 1000 410" role="img" aria-label="${escape(o.label||'Candlestick chart')}">`;
   for(let k=0;k<5;k++){const p=lo+(hi-lo)*k/4,yy=y(p);svg+=`<line class="chart-grid" x1="60" x2="930" y1="${yy}" y2="${yy}"/><text x="936" y="${yy+4}">${escape(o.currency===null?p.toFixed(2):money(p,o.currency||'USD'))}</text>`;}
   bars.forEach((b,i)=>{if(![b.open,b.high,b.low,b.close].every(Number.isFinite))return;const xx=x(i),color=b.close>=b.open?'#70b79e':'#df8d81';svg+=`<g><title>${escape(o.time(b.at))} · O ${b.open.toFixed(2)} H ${b.high.toFixed(2)} L ${b.low.toFixed(2)} C ${b.close.toFixed(2)}</title><line x1="${xx}" x2="${xx}" y1="${y(b.high)}" y2="${y(b.low)}" stroke="${color}"/><rect x="${xx-width/2}" y="${Math.min(y(b.open),y(b.close))}" width="${width}" height="${Math.max(1,Math.abs(y(b.open)-y(b.close)))}" fill="${color}"/></g>`;});
-  if(o.extra) svg+=`<line class="chart-grid" x1="${x(bars.length-.5)}" x2="${x(bars.length-.5)}" y1="20" y2="${bottom}" stroke-dasharray="3 4"/><text x="${x(bars.length)}" y="${bottom+14}" text-anchor="middle">Ziel</text>`;
+  if(o.extra) svg+=`<line class="chart-grid" x1="${x(bars.length-.5)}" x2="${x(bars.length-.5)}" y1="20" y2="${bottom}" stroke-dasharray="3 4"/><text x="${x(bars.length+(o.extra-1)/2)}" y="${bottom+14}" text-anchor="middle">Zukunft</text>`;
   const path=(points,yf)=>{let d='',last=null;for(const p of points){if(!Number.isFinite(p.v)){last=null;continue;}d+=`${last!==null&&p.i-last<=(p.gap||1)?'L':'M'}${x(p.i).toFixed(1)},${yf(p.v).toFixed(1)} `;last=p.i;}return d;};
   for(const l of upper) {svg+=`<path d="${path(l.points,y)}" fill="none" stroke="${l.color}" stroke-width="${l.width||1.5}" ${l.dash?`stroke-dasharray="${l.dash}"`:''} opacity="${l.opacity||1}"><title>${escape(l.name)}</title></path>`;if(l.dots)for(const p of l.points)if(Number.isFinite(p.v))svg+=`<circle cx="${x(p.i)}" cy="${y(p.v)}" r="${l.dots}" fill="${l.hollow?'none':l.color}" stroke="${l.color}"><title>${escape(p.title||l.name)}</title></circle>`;}
   if(lower.length){const lv=lower.flatMap(l=>l.points.map(p=>p.v)).filter(Number.isFinite),a=Math.min(...lv),b=Math.max(...lv)||a+1,ly=v=>lowBottom-(v-a)/((b-a)||1)*(lowBottom-lowTop);svg+=`<line class="chart-grid" x1="60" x2="930" y1="${lowTop}" y2="${lowTop}"/><text x="936" y="${lowTop+4}">${b.toFixed(1)}</text><text x="936" y="${lowBottom+4}">${a.toFixed(1)}</text>`;for(const l of lower)svg+=`<path d="${path(l.points,ly)}" fill="none" stroke="${l.color}" stroke-width="1.2"><title>${escape(l.name)}</title></path>`;}
@@ -255,52 +206,62 @@ function candleSvg(o) {
   const ticks=Math.min(6,bars.length);for(let k=0;k<ticks;k++){const i=Math.round(k*(bars.length-1)/Math.max(1,ticks-1));svg+=`<text x="${x(i)}" y="402" text-anchor="middle">${escape(o.tick(bars[i].at))}</text>`;}
   return svg+'</svg>';
 }
-const nyDay=t=>new Date(t).toLocaleDateString('de-DE',{timeZone:'America/New_York',day:'2-digit',month:'2-digit'});
 const nyTime=t=>new Date(t).toLocaleTimeString('de-DE',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit'});
-// Largest bar index whose start is at or before t (fills, forecast references).
+// Largest bar index whose start is at or before t (fills and levels).
 function barAt(times,t){let found=-1;for(let i=0;i<times.length;i++){if(times[i]<=t)found=i;else break;}return found;}
 
-let forecastData=null, forecastKey='', forecastFetched=0, forecastSerial=0;
-const forecastHidden=new Set();
-async function renderForecast() {
-  const strategy=state?.trading_mode, symbol=selected;
-  const show=strategy==='daily'&&symbol;
-  $('forecast-panel').hidden=!show; if(!show) return;
-  const key=strategy+':'+symbol;
-  if(key===forecastKey&&Date.now()-forecastFetched<300000) return;
-  forecastKey=key; forecastFetched=Date.now();
-  const serial=++forecastSerial;
-  $('forecast-title').textContent=`${symbol} · was jedes Modell vorhergesagt hat`;
+const price=(value,currency)=>value==null?'—':!currency||currency==='GBX'?`${value.toFixed(2)}${currency?' p':''}`:money(value,currency);
+const share=(value,digits=1)=>value==null?'—':`${(value*100).toFixed(digits).replace('.',',')} %`;
+const change=value=>value==null?'—':`${value>0?'+':''}${share(value,2)}`;
+const dayIn=(at,zone)=>new Date(at).toLocaleDateString('de-DE',{timeZone:zone,day:'2-digit',month:'2-digit'});
+const predictionViews=s=>[{id:'alpaca',view:s.trading_mode==='daily'?{entries_enabled:s.entries_enabled,stocks:s.symbols.map(x=>({...x,currency:'USD'}))}:null},
+  {id:'trading212',view:s.trading212?.enabled?s.trading212.prediction:null}].filter(b=>b.view);
+// Each broker's strongest forecasts first.
+const predictionStocks=views=>views.flatMap(b=>(b.view.stocks||[]).map(r=>({...r,broker:b.id,id:`${b.id}|${r.symbol}`,forecast:r.forecast||{}})).sort((x,y)=>(y.forecast.edge??-9)-(x.forecast.edge??-9)));
+let predictionStock='', predictionFetched=0, predictionSerial=0;
+function renderPrediction(s) {
+  const views=predictionViews(s), z=s.settings, m=s.model; $('prediction').hidden=!views.length; if(!views.length) return;
+  const stocks=predictionStocks(views), margin=share(z.prediction_error_margin,0), scan=s.universe||{};
+  $('prediction-state').textContent=brokerStates(views); $('prediction-actions').innerHTML=brokerButtons(views,'daily');
+  $('prediction-note').textContent=`Ein Modell für alle Aktien, gelernt aus den Tageskerzen der S&P-500-Aktien von 2003 bis ${m.trained_through.slice(0,4)}, schätzt den Kurs in ${m.horizon} Handelstagen. Der Bot kauft Aktien, die mindestens ${share(z.prediction_min_edge)} besser laufen sollen als der Markt, und verkauft sie, sobald sie schlechter laufen sollen. Liegen die Prognosen einer Aktie im Schnitt mehr als ${margin} daneben, sinkt ihr „Einsatz pro Aktie“ im selben Verhältnis. Notbremse: Stop-Loss ${share(z.prediction_stop_loss,0)} unter dem Kaufkurs. Nachrichten können einen Kauf nur verhindern.`;
+  const scores=stocks.map(r=>r.forecast.score).filter(Boolean), days=scores.reduce((sum,x)=>sum+x.days,0), mean=key=>days?scores.reduce((sum,x)=>sum+x.days*x[key],0)/days:null;
+  $('prediction-score').innerHTML=[['Geprüfte Prognosen',days?days.toLocaleString('de-DE'):'—',`alle Aktien, ab ${Number(m.trained_through.slice(0,4))+1}; davon hat das Modell nichts gelernt`],[`Höchstens ${margin} daneben`,share(mean('within')),'der echte Kurs lag so nah an der Prognose'],
+    ['Im Schnitt daneben',share(mean('miss'),2),`„Kurs bleibt gleich“ läge ${share(mean('unchanged_miss'),2)} daneben`],['Richtung richtig',share(mean('direction')),`immer „Kurs steigt“ zu sagen träfe in ${share(mean('rose'))}`]].map(([k,v,note])=>`<div><span>${k}</span><strong>${escape(v)}</strong><small class="muted">${escape(note)}</small></div>`).join('');
+  $('prediction-chance').textContent=`Chance auf ±${margin}`;
+  $('prediction-rows').innerHTML=stocks.map(r=>{const f=r.forecast,g=f.score,made=f.miss!=null; return `<tr><td><small>${BROKERS[r.broker]}</small><br><button type="button" data-prediction="${escape(r.id)}" aria-pressed="${r.id===predictionStock}">${escape(r.symbol)}</button></td><td>${made?`${price(f.last_close,r.currency)} → ${price(f.price,r.currency)}<br><small class="muted">${change(f.expected_return)} · Kurs vom ${dayIn(f.bar_at,f.market_timezone)}</small>`:'—'}</td><td class="${f.edge>0?'buy':f.edge<0?'sell':''}">${change(f.edge)}</td><td>${made?`${share(f.within,0)}<br><small class="muted">üblich: ${share(f.miss)} daneben</small>`:'—'}</td><td>${g?`${share(g.within,0)} von ${g.days}<br><small class="muted">Ø ${share(g.miss)} daneben</small>`:'—'}</td><td>${signal(f.action||'WAIT')}<br><small class="muted">${escape(f.reason||r.error||'Wartet auf die erste Prognose')}</small></td></tr>`;}).join('')||'<tr><td colspan="6" class="empty">Noch keine Aktien ausgewählt.</td></tr>';
+  $('scan-summary').textContent=!s.symbols||s.trading_mode!=='daily'?'':z.universe_mode==='market'?`Alpaca: Der Scanner sucht unter ${(scan.total_assets||0).toLocaleString('de-DE')} US-Aktien die ${z.scan_candidates} lebhaftesten, die im S&P 500 sind, denn von solchen Aktien hat das Modell gelernt. Stand ${time(scan.at)}${s.scan_status.message?' · '+s.scan_status.message:''}. Trading 212: die Werte aus der JSON-Datei.`:'Alpaca: feste Liste aus SYMBOLS. Trading 212: die Werte aus der JSON-Datei.';
+  renderPredictionChart(stocks);
+}
+async function renderPredictionChart(stocks) {
+  const charts=stocks.filter(r=>r.forecast.miss!=null); if(!charts.length) return;
+  if(!charts.some(r=>r.id===predictionStock)) {predictionStock=charts[0].id;predictionFetched=0;}
+  if(Date.now()-predictionFetched<300000) return;
+  predictionFetched=Date.now();
+  const serial=++predictionSerial, stock=charts.find(r=>r.id===predictionStock);
   try {
-    const r=await fetch(`/api/predictions/${encodeURIComponent(symbol)}?strategy=${encodeURIComponent(strategy)}`);
-    const data=await r.json(); if(serial!==forecastSerial) return;
-    if(!r.ok) throw Error(data.error||'Prognosedaten nicht verfügbar');
-    forecastData=data; drawForecast();
-  } catch(err) {if(serial===forecastSerial){forecastFetched=0;$('forecast-chart').textContent=err.message;$('forecast-status').textContent='NICHT VERFÜGBAR';}}
+    const r=await fetch(`/api/predictions/${stock.broker}/${encodeURIComponent(stock.symbol)}`); const d=await r.json();
+    if(serial!==predictionSerial) return;
+    if(!r.ok) throw Error(d.error||'Chartdaten nicht verfügbar');
+    drawPrediction(stock,d);
+  } catch(err) {if(serial===predictionSerial){predictionFetched=Date.now()-240000;$('prediction-chart').textContent=err.message;$('prediction-legend').innerHTML='';}}
 }
-function drawForecast() {
-  const d=forecastData, bars=d.bars||[];
-  const models=Object.keys(d.names||{}).filter(id=>d.forecasts.some(f=>f.models[id]));
-  $('forecast-legend').innerHTML=[...models,'actual'].map(id=>`<label><input type="checkbox" data-series="${escape(id)}" ${forecastHidden.has(id)?'':'checked'}>${swatch(MODEL_COLORS[id]||'#aaa')}${escape(id==='actual'?'Tatsächlicher Kurs am Ziel':d.names[id])}</label>`).join('')+'<span>▲ Kauf · ▼ Verkauf (Fills)</span>';
-  $('forecast-status').textContent='TAGESKERZEN';
-  if(!bars.length){$('forecast-chart').textContent='Noch keine Kerzen verfügbar.';$('forecast-table').innerHTML='';return;}
-  const times=bars.map(b=>Date.parse(b.at)), last=times.at(-1);
-  const target=t=>{if(t==null)return bars.length;const ms=Date.parse(t),exact=times.indexOf(ms);return exact>=0?exact:barAt(times,ms);};
-  const extra=d.forecasts.some(f=>f.status==='pending')?1:0;
-  const lines=[];
-  for(const id of models){if(forecastHidden.has(id))continue;const color=MODEL_COLORS[id]||'#aaa';
-    lines.push({name:d.names[id],color,width:1.2,opacity:.85,dots:2.5,points:d.forecasts.filter(f=>f.status==='resolved'&&f.models[id]).map(f=>({i:target(f.target_at),v:f.models[id].price,gap:3,title:`${d.names[id]}: ${money(f.models[id].price)} (${percent(f.models[id].return)}) für ${nyDay(f.target_at)}`}))});
-    for(const f of d.forecasts.filter(f=>f.status==='pending'&&f.models[id])) lines.push({name:`${d.names[id]} (offen)`,color,dash:'5 4',dots:3,hollow:true,points:[{i:barAt(times,Date.parse(f.reference_at)),v:f.reference},{i:target(f.target_at),v:f.models[id].price,gap:99,title:`${d.names[id]}: ${money(f.models[id].price)} (${percent(f.models[id].return)}), noch offen`}]});}
-  const markers=[];
-  if(!forecastHidden.has('actual')) for(const f of d.forecasts.filter(f=>f.status==='resolved')) markers.push({i:target(f.target_at),v:f.actual,kind:'actual',title:`Tatsächlich ${money(f.actual)} (${percent(f.actual_return)}) · Bezug ${money(f.reference)}`});
-  for(const fill of d.fills||[]) markers.push({i:barAt(times,Date.parse(fill.at)),v:fill.price,kind:fill.side==='buy'?'buy':'sell',title:`${fill.side==='buy'?'Kauf':'Verkauf'} ${fill.qty} zu ${money(fill.price)} · ${time(fill.at)}`});
-  $('forecast-chart').innerHTML=candleSvg({bars,lines,markers,extra,label:'Kerzen mit den Prognosen jedes Modells und dem tatsächlichen Kurs',time:nyDay,tick:nyDay});
-  const resolved=d.forecasts.filter(f=>f.status==='resolved').length;
-  $('forecast-note').textContent=`Punkte: Kurs, den jedes Modell für das Ziel vorhergesagt hat (Bezugskurs × (1 + vorhergesagte Rendite)); weiße Rauten: tatsächlicher Kurs. Horizont: ${d.horizon}. ${resolved} aufgelöste Prognosen im Bild, offene Prognosen gestrichelt (Bezug: letzter Schlusskurs, da die nächste Eröffnung noch unbekannt ist). Nur gespeicherte Prognosen, nichts nachträglich berechnet.`;
-  $('forecast-model-heads').outerHTML=`<th id="forecast-model-heads" colspan="1">${models.map(id=>escape(d.names[id])).join(' / ')}</th>`;
-  $('forecast-table').innerHTML=[...d.forecasts].reverse().slice(0,8).map(f=>{const actual=f.status==='resolved'?f.actual_return:null;return `<tr><td>${escape(nyDay(f.bar_at))}${f.status==='pending'?' <small class="muted">offen</small>':''}</td><td>${money(f.reference)}</td><td>${models.map(id=>{const m=f.models[id];if(!m)return '—';const hit=actual==null?'':Math.sign(m.return)===Math.sign(actual)?'buy':'sell';return `<span class="${hit}">${percent(m.return)}</span>`;}).join(' / ')}</td><td>${actual==null?'—':`${money(f.actual)} (${percent(actual)})`}</td></tr>`;}).join('')||'<tr><td colspan="4" class="empty">Noch keine gespeicherten Prognosen für diese Aktie.</td></tr>';
+function drawPrediction(stock,d) {
+  const f=stock.forecast, zone=f.market_timezone, day=at=>dayIn(at,zone), cost=v=>price(v,stock.currency), margin=share(d.margin,0), color=PALETTE[0];
+  $('prediction-title').textContent=`${stock.symbol} · Prognose gegen Wirklichkeit`;
+  const line=factor=>d.line.map(p=>({i:p.x,v:p.price*factor,title:`Vorhergesagt am ${day(p.made)}: ${cost(p.price)}${p.real==null?', noch offen':` · echter Kurs ${cost(p.real)}, ${change(p.off)}`}`}));
+  const lines=[{name:`Prognose von ${d.horizon} Tagen vorher`,color,width:2,dots:2.2,points:line(1)},{name:`Prognose +${margin}`,color,dash:'5 4',width:1,points:line(1+d.margin)},{name:`Prognose −${margin}`,color,dash:'5 4',width:1,points:line(1-d.margin)}];
+  $('prediction-legend').innerHTML=`<span>${escape(stock.symbol)} · Tageskerzen</span><span>${swatch(color)} Kurs, den das Modell ${d.horizon} Handelstage vorher geschätzt hat</span><span>gestrichelt: ${margin} darüber und darunter</span>`;
+  $('prediction-chart').innerHTML=candleSvg({bars:d.bars,lines,extra:d.horizon,currency:stock.currency==='GBX'?null:stock.currency,label:`Tageskerzen ${stock.symbol} mit den Prognosen und ${margin} Fehlergrenze`,time:day,tick:day});
+  $('prediction-chart').scrollLeft=1000;  // On a phone the latest days come first.
+  $('prediction-chart-note').textContent=(d.score?`${d.score.days} Prognosen geprüft: ${share(d.score.within)} lagen höchstens ${margin} daneben, im Schnitt waren es ${share(d.score.miss,2)} („Kurs bleibt gleich“: ${share(d.score.unchanged_miss,2)}). `:'')+'Alle Prognosen rechnet das fertige Modell aus den Kerzen, die es an dem Tag schon gab.';
+  $('prediction-drivers').innerHTML=[['Üblicher Kursanstieg in dieser Zeit',f.usual_return],['Vorsprung zum Markt laut Modell',f.edge],...f.drivers.map(x=>[`… davon durch: ${x.name}`,x.impact])].map(([k,v])=>`<div class="driver"><span>${escape(k)}</span><span class="${v>0?'buy':v<0?'sell':''}">${change(v)}</span></div>`).join('');
+  $('prediction-past').innerHTML=d.line.filter(p=>p.real!=null).slice(-8).reverse().map(p=>`<tr><td>${day(d.bars[p.x].at)}</td><td>${cost(p.price)}</td><td>${cost(p.real)}</td><td class="${Math.abs(p.off)<=d.margin?'buy':'sell'}">${change(p.off)}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">Noch keine geprüften Prognosen.</td></tr>';
+  const news=stock.research, opinion=news?.opinions?.[0];
+  $('prediction-more').hidden=stock.broker!=='alpaca'; if(stock.broker!=='alpaca') return;
+  $('news').innerHTML=(opinion?`<p class="small">${signal(opinion.action)} ${escape(opinion.rationale)}</p>`:'')+((news?.sources||[]).map(n=>{let url;try{url=new URL(n.url);}catch{return '';}return ['https:','http:'].includes(url.protocol)?`<div class="news-item"><a href="${escape(url.href)}" target="_blank" rel="noopener noreferrer">${n.id}. ${escape(n.title)} ↗</a><small>${escape(n.provider)} · ${time(n.published_at)}</small></div>`:'';}).join('')||`<p class="empty">${escape(news?.message||state.research_status.message||'Keine aktuellen Nachrichten')}</p>`);
+  $('decisions').innerHTML=state.events.filter(e=>e.symbol===stock.symbol).slice(0,8).map(e=>`<div class="timeline-item">${signal(e.action)} <time>${time(e.at)}</time><p>${escape(e.reason)}</p></div>`).join('')||'<p class="empty">Noch keine Entscheidung zu dieser Aktie.</p>';
 }
-$('forecast-legend').addEventListener('change',e=>{const id=e.target.dataset.series;if(!id||!forecastData)return;e.target.checked?forecastHidden.delete(id):forecastHidden.add(id);drawForecast();});
+$('prediction-rows').addEventListener('click',e=>{const b=e.target.closest('[data-prediction]');if(!b||!state) return;predictionStock=b.dataset.prediction;predictionFetched=0;renderPrediction(state);$('prediction-title').scrollIntoView({behavior:'smooth',block:'start'});});
 
 let loopChartSymbol=null, loopChartKey='', loopChartFetched=0, loopChartSerial=0;
 async function renderLoopChart(s) {
@@ -413,22 +374,16 @@ function renderTrading212(s) {
   if(!t212Seen) {t212Seen=true;$('t212-old').open=(t.prediction?.share||0)+(t.loop?.share||0)>0;}
   $('t212-note').textContent=`${t.engine.message||t.engine.status} · Entries ${t.entries_enabled?'enabled':'paused'} · budget ${money(budget,code)} from this account only · ${t.allow_fx?'Foreign-currency orders allowed (FX fees may apply)':'Same-currency entries only'} · Kursdaten: ${t.data_source==='yahoo'?'Yahoo Finance (kostenlos)':'Twelve Data'+(t.data_configured?'':' – TWELVEDATA_API_KEY fehlt')} · ${t.mappings?.error?`Liste ${escape(t.mappings.file)}: ${escape(t.mappings.error)}`:`${t.mappings?.count??0} Werte aus ${escape(t.mappings?.file||'')} geladen`}${t.halt?' · DRAWDOWN STOP ACTIVE':''}. Aufteilung nach den Gewichtungen oben: Trend-Bot ${share(t.trend)}, Prediction-Bot ${share(t.prediction)}, Trading-Loop ${share(t.loop)}.`;
   if(t.ready_problem&&!t.entries_enabled) $('t212-note').textContent+=` Noch nicht startklar: ${t.ready_problem}. Die Alpaca-Bots laufen davon unabhängig.`;
-  const prediction=t.prediction||{},lp=t.loop||{},training=prediction.training||{};
+  const lp=t.loop||{};
   const data=t.data_status||{},evaluation=t.loop_evaluation||{};
   $('t212-aliases').textContent=Object.entries(t.mapping_resolution?.aliases||{}).map(([old,current])=>`${old} → ${current} (ISIN, Börse und Währung geprüft)`).join(' · ');
   $('t212-loop-tests').innerHTML=(lp.tests||[]).map(v=>`<div class="log-row"><b>${escape(v.version)}</b><span>${escape(v.status)} · ${v.tested} getestet · ${v.green} grün · ${v.errors} Fehler<br><small>${escape(v.error||(v.rows||[]).find(r=>r.error)?.error||(v.rejections||[]).join('; ')||(v.tested?'Prüfergebnisse verfügbar; nur das aktuelle BUY der besten grünen Version kann kaufen':'Kein berechnetes Ergebnis verfügbar'))}</small></span></div>`).join('')||'Waiting for active versions and individual test results.';
   $('t212-data-status').textContent=`Daily data: ${data.status||'waiting'} · ${data.loaded??0}/${data.total??t.mappings?.count??0} listings${data.symbol?' · '+data.symbol:''}${data.at?' · '+time(data.at):''} · Loop evaluation: ${evaluation.status||'waiting'}${evaluation.version?' · '+evaluation.version:''}`;
   $('t212-diagnosis').innerHTML=(t.diagnosis||[]).map(d=>`<div class="log-row"><b class="${d.ok===true?'buy':d.ok===false?'sell':'hold'}">${d.ok===true?'✓':d.ok===false?'✗':'•'} ${escape(d.step)}</b><span>${escape(d.detail)}</span></div>`).join('');
   $('t212-data-errors').innerHTML=[...Object.entries(t.errors||{}),...Object.entries(evaluation.errors||{})].map(([key,message])=>`<div class="log-row"><b>${escape(key)}</b><span>${escape(message)}</span></div>`).join('');
-  $('t212-daily-toggle').textContent=prediction.entries_enabled?'Pause prediction entries':'Enable prediction entries';
-  $('t212-loop-toggle').textContent=lp.entries_enabled?'Pause loop entries':'Enable loop entries';
-  $('t212-daily-toggle').disabled=$('t212-loop-toggle').disabled=!t.configured;
-  $('t212-train').disabled=!t.configured||['running','starting'].includes(training.status);
-  $('t212-training').textContent=`${training.status||'Waiting for data'}${training.symbol?' · '+training.symbol:''}${training.message?' · '+training.message:''} · ${prediction.min_votes||3}/3 model votes required. ${prediction.ready_problem||''}${lp.ready_problem?' · Loop: '+lp.ready_problem:''}`
-    +` · ${regimeText(t.regime,'Marktlage')}`+(t.sizing?` · pro Aktie höchstens ${pct100(t.sizing.position_fraction)} %, investiert höchstens ${pct100(t.sizing.gross_fraction)} % (Prognosen und Trading-Loop)`:'')
-    +Object.entries(t.cooldown||{}).filter(([,c])=>c.active).map(([m,c])=>` · ${m==='loop'?'Trading-Loop':'Prognosen'}: ${c.reason}`).join('');
-  $('t212-predictions').innerHTML=(prediction.stocks||[]).map(r=>`<tr><td>${escape(r.symbol)}</td><td>${(r.models||[]).map(m=>`<div>${escape(m.name)}: ${outlook(m.signal)} ${percent(m.expected_return)}</div>`).join('')||'Waiting for trained models'}</td><td>${percent(r.expected_return)}</td><td>${r.eligible===true?'Validated':r.eligible===false?(r.research_trade?'Nicht bestanden – Forschungs-Trades erlaubt (nur Demokonto)':'Research only: validation did not pass'):'Not trained'}<br><small>${escape(r.quality?.status||'waiting')}<br>${escape((r.validation?.reasons||[]).join('; '))}</small></td><td>${signal(r.action||'WAIT')}<br><small>${escape(r.reason)}</small></td></tr>`).join('')||'<tr><td colspan="5" class="empty">Daily data is loading. Each stock trains independently; one missing listing does not stop the others.</td></tr>';
-  $('t212-training-log').innerHTML=(prediction.training_history||[]).map(e=>`<div class="log-row"><time>${time(e.at)}</time><span>${escape(e.symbol||'')} ${escape(e.model||'')} · ${escape(e.message)}</span></div>`).join('');
+  $('t212-loop-toggle').textContent=lp.entries_enabled?'Pause loop entries':'Enable loop entries'; $('t212-loop-toggle').disabled=!t.configured;
+  $('t212-rules').textContent=`${lp.ready_problem?'Trading-Loop: '+lp.ready_problem+' · ':''}${regimeText(t.regime,'Marktlage')}`+(t.sizing?` · pro Aktie höchstens ${pct100(t.sizing.position_fraction)} %, investiert höchstens ${pct100(t.sizing.gross_fraction)} %`:'')
+    +Object.entries(t.cooldown||{}).filter(([,c])=>c.active).map(([m,c])=>` · ${BOT_NAMES[m]}: ${c.reason}`).join('');
   $('t212-positions').innerHTML=(account?.positions||[]).map(p=>`<div class="position"><b>${escape(p.symbol)}</b><span>${escape(p.qty)} shares</span><span>${money(Number(p.market_value),p.currency)}</span><span>${money(Number(p.unrealized_pl),p.currency)} unrealized</span></div>`).join('')||'No open Trading 212 positions.';
 }
 async function trading212Control(action,strategy='all') {
@@ -436,8 +391,6 @@ async function trading212Control(action,strategy='all') {
 }
 $('t212-toggle').addEventListener('click',()=>trading212Control(state?.trading212?.entries_enabled?'pause':'resume'));
 $('t212-retest').addEventListener('click',()=>trading212Control('retest'));
-$('t212-daily-toggle').addEventListener('click',()=>trading212Control(state?.trading212?.prediction?.entries_enabled?'pause':'resume','daily'));
 $('t212-loop-toggle').addEventListener('click',()=>trading212Control(state?.trading212?.loop?.entries_enabled?'pause':'resume','loop'));
-$('t212-train').addEventListener('click',()=>trading212Control('train','daily'));
 $('t212-reset').addEventListener('click',()=>{if(confirm('Reset the Trading 212 drawdown peak? Entries will stay paused.'))trading212Control('reset_peak');});
 refresh(); setInterval(refresh,5000);
