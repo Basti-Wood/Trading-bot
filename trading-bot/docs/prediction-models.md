@@ -131,7 +131,9 @@ Order (see question 2) on the older years for different settings; the first five
 
 ## The check on the years 2022–2026
 
-These years were opened once, after the model, its settings and the trading rules were final. Nothing was changed afterwards. Two things were known before: a preview of the dashboard had shown a few forecasts for 2026 once the choice was final, and the old bot had been replayed on 2019–2026 earlier ([trend-bot.md](trend-bot.md)).
+These years were opened once, after the model, its settings and the trading rules were final. Two things were known before: a preview of the dashboard had shown a few forecasts for 2026 once the choice was final, and the old bot had been replayed on 2019–2026 earlier ([trend-bot.md](trend-bot.md)).
+
+One mistake was corrected afterwards. On exchange days without a price for the European index fund (up to three a year), its last move was counted again. The European numbers for 2022–2026 are calculated again without it: the bot's return fell from 4.0 to 3.9 % a year and its extra from 1.2 to 1.0 %, everything else rounds to the same number. The older European numbers still contain it (one to five days a year). The model and all US numbers are not affected.
 
 | | All S&P 500 stocks | Scanner stocks | 11 US stocks | 20 European stocks |
 |---|---:|---:|---:|---:|
@@ -179,9 +181,9 @@ The bot buys above an edge of 0.3 %, sells below 0, uses a stop of 15 % and inve
 | Extra (t) | +2.5 % (1.6) | +2.9 % (2.1) | +1.7 % (2.0) | +0.5 % (0.6) |
 | Worst fall from a previous high | 18 % | 8 % | 7 % | 15 % |
 | **2022–2026**, opened once | | | | |
-| Bot, return on its budget per year | 3.3 % | 7.7 % | 3.6 % | 4.0 % |
+| Bot, return on its budget per year | 3.3 % | 7.7 % | 3.6 % | 3.9 % |
 | Whole list, same money invested | 2.7 % | 3.4 % | 1.9 % | 2.9 % |
-| Extra (t) | +0.9 % (0.4) | +4.2 % (1.6) | +1.7 % (1.4) | +1.2 % (0.9) |
+| Extra (t) | +0.9 % (0.4) | +4.2 % (1.6) | +1.7 % (1.4) | +1.0 % (0.8) |
 | Money invested on average | 26 % | 20 % | 9 % | 18 % |
 | Worst fall from a previous high | 7 % | 6 % | 5 % | 5 % |
 | Trades per year | 180 | 147 | 66 | 76 |

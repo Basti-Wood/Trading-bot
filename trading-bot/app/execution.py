@@ -2,7 +2,7 @@
 import hashlib
 import math
 from . import regime, sizing, streak
-from .allocation import BOTS, bot_capital, bot_share
+from .allocation import BOTS, bot_capital, bot_share, free_money
 from .broker import BrokerError
 from .store import utcnow
 
@@ -30,7 +30,7 @@ class Executor:
                     "filled_at": remote.get("filled_at")})
             except BrokerError as exc:
                 if exc.status == 404 and local.get("type") == "stop":
-                    # A stop can only be placed once per position, so trying again is safe.
+                    # Trying again is safe: Alpaca reserves the shares of an open stop and would refuse a second one.
                     self.store.update_order(local["client_id"], {**local, "status": "rejected"})
                     continue
                 # A 404 after a timed-out POST is ambiguous: do not retry or discard it.
@@ -66,6 +66,8 @@ class Executor:
     def protect(self, symbol, qty, price, session):
         """A good-till-canceled stop for an open position; at most five attempts a day."""
         self.changed = False
+        if any(o["symbol"] == symbol and o.get("type") == "stop" for o in self.store.unresolved_orders()):
+            return False  # What became of the last attempt is not known yet.
         for attempt in range(1, 6):
             cid = f"ensemble-{self.scope()}-{self.config.trading_mode}-{session}-{symbol}-stop{attempt}"
             if not self.store.order(cid):
@@ -145,7 +147,7 @@ class Executor:
             # If any entry is pending, wait for a fresh account snapshot before allocating again.
             if any(o["side"] == "buy" for o in orders):
                 return "Wartet, bis ein anderer Kauf erledigt ist"
-            cash = min(float(account["cash"]), float(account["buying_power"]))
+            cash = free_money(self.store, capital, min(float(account["cash"]), float(account["buying_power"])), positions)
             if cfg.trend:
                 budget = min(amount, cash)
             else:
@@ -206,8 +208,9 @@ class Executor:
             # Distinct from daily IDs so both bots can trade a symbol on the same day.
             base_id = f"ensemble-{scope}-loop-{session}-{symbol}-{side}"
         if cfg.trend:
-            attempt = len(self.store.session_entries(symbol, session)) + 1 if side == "buy" else ""
-            base_id = f"ensemble-{scope}-trend-{session}-{symbol}-{side}{attempt}"
+            # The switch for the trend rule can lead to several purchases and sales of a fund on one day.
+            entries = len(self.store.session_entries(symbol, session))
+            base_id = f"ensemble-{scope}-trend-{session}-{symbol}-{side}{entries + 1 if side == 'buy' else entries or ''}"
         if cfg.scalp:
             # Several round trips per day: number each entry; its exit carries the same number.
             entries = len(self.store.session_entries(symbol, session))

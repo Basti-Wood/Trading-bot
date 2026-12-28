@@ -28,6 +28,14 @@ def walk(days=420, seed=0, usual=.015, end="2026-10-14", zone="America/New_York"
                          "close": close, "volume": 1e6}, index=index)
 
 
+def tool():
+    """tools/train_forecast.py, which is no package of the app."""
+    folder = str(Path(__file__).resolve().parents[1] / "tools")
+    with patch.object(sys, "path", [folder, *sys.path]):
+        import train_forecast
+    return train_forecast
+
+
 class InputTests(TempCase):
     def test_future_prices_cannot_change_past_inputs(self):
         bars, index = walk(seed=1), walk(seed=2)
@@ -59,6 +67,16 @@ class InputTests(TempCase):
         self.assertEqual(predict(self.cfg, "SPY", bars.tail(forecasting.HISTORY), index)[0]["symbol"], "SPY")
 
 
+    def test_the_index_stands_still_on_a_day_without_its_candle(self):
+        bars, index = walk(seed=1), walk(seed=2)
+        still = index.copy()
+        still.iloc[-3, :4] = index.close.iloc[-4]
+        compared = ["beta", "ahead5", "ahead20", "ahead120"]
+        table = features(bars, index.drop(index.index[-3]))
+        pd.testing.assert_frame_equal(table[compared], features(bars, still)[compared])
+        self.assertEqual(table.m_r5.iloc[-3], table.m_r5.iloc[-4])
+
+
 class ModelTests(TempCase):
     def test_file_fits_the_code(self):
         self.assertEqual(len(MODEL["typical"]), len(FEATURES))
@@ -79,11 +97,7 @@ class ModelTests(TempCase):
         np.testing.assert_allclose(score(rows), [sum(leaf(row, root) for root in TREES["root"]) for row in rows])
 
     def test_the_training_tool_exports_exactly_what_it_learned(self):
-        tools = str(Path(__file__).resolve().parents[1] / "tools")
-        sys.path.insert(0, tools)
-        self.addCleanup(sys.path.remove, tools)
-        import train_forecast as tool
-        parts = []
+        training, parts = tool(), []
         for seed in range(12):
             table = features(walk(500, seed + 10), walk(500, 99))
             # The outcome follows one input, so there is something to learn.
@@ -91,17 +105,23 @@ class ModelTests(TempCase):
             parts.append(table.tz_localize(None).assign(symbol=f"S{seed}").reset_index(names="date"))
         data, learners = pd.concat(parts, ignore_index=True).sort_values(["date", "symbol"], ignore_index=True), []
 
-        def learner(real=tool.HistGradientBoostingRegressor, **settings):
+        def learner(real=training.HistGradientBoostingRegressor, **settings):
             learners.append(real(**settings))
             return learners[-1]
-        with patch.object(tool, "SETTINGS", {**tool.SETTINGS, "max_iter": 20, "min_samples_leaf": 50}), \
-                patch.object(tool, "HistGradientBoostingRegressor", learner):
-            model = tool.train(data, "2026-06-01")
+        with patch.object(training, "SETTINGS", {**training.SETTINGS, "max_iter": 20, "min_samples_leaf": 50}), \
+                patch.object(training, "HistGradientBoostingRegressor", learner):
+            model = training.train(data, "2026-06-01")
         trees = {key: np.array(value) for key, value in model["trees"].items()}
         fresh = features(walk(500, 50), walk(500, 98))[FEATURES]
         np.testing.assert_allclose(score(fresh, trees), learners[0].predict(fresh.to_numpy()), atol=1e-4)
         self.assertGreater(np.corrcoef(score(fresh, trees), fresh.r5)[0, 1], .8)
         self.assertEqual((model["trained_through"], len(model["typical"])), ("2026-05-31", len(FEATURES)))
+        self.assertRegex(model["version"], "^2026-[0-9a-f]{8}$")
+
+    def test_the_version_changes_with_the_content(self):
+        content = {key: value for key, value in MODEL.items() if key not in ("version", "stocks")}
+        self.assertEqual(MODEL["version"], tool().version("2026-01-01", content))
+        self.assertNotEqual(MODEL["version"], tool().version("2026-01-01", {**content, "drift": .1}))
 
 
 class ForecastTests(TempCase):
@@ -172,25 +192,26 @@ class ForecastTests(TempCase):
         self.assertEqual((old["score"], old["line"], len(old["bars"])), (None, [], 90))
 
 
-class DecisionTests(unittest.TestCase):
+class DecisionTests(TempCase):
     def test_buys_above_the_minimum_edge_and_sells_below_zero(self):
         cfg = Mock(prediction_error_margin=.03, prediction_min_edge=.003, trading_mode="daily")
         for answer, expected in ((.4, "BUY"), (.02, "HOLD"), (-.02, "SELL")):  # times the usual five-day move of about 3 %
             with patch("app.forecast.score", side_effect=lambda rows, answer=answer: np.full(len(rows), answer)):
                 forecast = predict(cfg, "SPY", walk(seed=1), walk(seed=2))[0]
-            self.assertEqual((forecast["forecast_signal"], decide(forecast, NOW)[0]), (expected, expected))
+            self.assertEqual((forecast["forecast_signal"], decide(cfg, forecast, NOW)[0]), (expected, expected))
 
     def test_news_can_only_stop_a_purchase(self):
         for signal in ("BUY", "HOLD", "SELL"):
             for news in ("BUY", "HOLD", "SELL"):
                 expected = "HOLD" if (signal, news) == ("BUY", "SELL") else signal
-                self.assertEqual(decide(outlook(signal), NOW, news)[0], expected)
+                self.assertEqual(decide(self.cfg, outlook(signal), NOW, news)[0], expected)
 
     def test_old_unclear_or_replaced_forecasts_do_nothing(self):
         for changes, reason in (({"bar_at": "2026-10-01T04:00:00Z"}, "zu alt"), ({"bar_at": "2026-10-20T04:00:00Z"}, "zu alt"),
-                                ({"bar_at": None}, "zu alt"), ({"bar_at": "2026-10-14"}, "unklar"), ({"model_version": "old"}, "Neues Modell")):
+                                ({"bar_at": None}, "zu alt"), ({"bar_at": "2026-10-14"}, "unklar"), ({"model_version": "old"}, "Neues Modell"),
+                                ({"min_edge": .001}, "neue Einstellungen"), ({"margin": .05}, "neue Einstellungen")):
             for signal in ("BUY", "SELL"):
-                action, why = decide({**outlook(signal), **changes}, NOW)
+                action, why = decide(self.cfg, {**outlook(signal), **changes}, NOW)
                 self.assertEqual(action, "HOLD")
                 self.assertIn(reason, why)
 

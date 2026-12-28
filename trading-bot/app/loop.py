@@ -312,9 +312,9 @@ def exited_since(store, symbol, entry_at):
     except (TypeError, ValueError):
         return True
     strategy = getattr(store, "strategy", "loop")
-    for order in getattr(store, "root", store).orders(500):
+    for order in getattr(store, "root", store).orders(500, symbol):
         try:
-            if (order.get("symbol") == symbol and order.get("side") == "sell"
+            if (order.get("side") == "sell"
                     and order.get("strategy", "daily") == strategy and pd.Timestamp(order["at"]).date() >= start):
                 return True
         except (KeyError, TypeError, ValueError):

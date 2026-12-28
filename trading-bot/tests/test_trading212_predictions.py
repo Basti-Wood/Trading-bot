@@ -178,6 +178,11 @@ class PredictionPipelineTests(EngineFixture):
         self.assertIn("252 vollständige Tageskerzen", self.engine.prediction("NEWd_EQ", NOW)["reason"])
         self.assertIsNone(self.store.get(f"prediction:{TICKER}"))  # Alpaca's journal stays untouched.
 
+    def test_a_renamed_index_is_still_found(self):
+        self.engine.store.set("mapping_resolution", {"aliases": {self.cfg.trading212_benchmark: "NEW1d_EQ"}})
+        self.tick({TICKER: self.candles(1), "NEW1d_EQ": self.candles(2)})
+        self.assertTrue(self.engine.daily.get(f"prediction:{TICKER}"))
+
     def test_without_the_index_there_is_no_forecast_but_a_reason(self):
         self.tick({TICKER: self.candles(1)})
         self.assertIsNone(self.engine.daily.get(f"prediction:{TICKER}"))

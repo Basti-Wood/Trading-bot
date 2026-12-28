@@ -12,6 +12,7 @@ Companies that vanished from Yahoo are missing, so results are a little too good
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
+import hashlib
 import html
 import json
 from pathlib import Path
@@ -117,6 +118,11 @@ def short(values, digits=6):
     return [float(f"{value:.{digits}g}") for value in values]
 
 
+def version(end, model):
+    """Named after the content: a model built again with other prices or settings must not pass for the old one."""
+    return f"{end[:4]}-{hashlib.sha256(json.dumps(model).encode()).hexdigest()[:8]}"
+
+
 def train(table, end):
     """The model that could have been built at `end`: only outcomes known two weeks before it are used."""
     table = table[(table.date < pd.Timestamp(end) - pd.Timedelta(days=14)) & table.outcome.notna()]
@@ -141,11 +147,12 @@ def train(table, end):
     line = LinearRegression().fit(volatility, moved)
     ratio = np.exp(moved - line.predict(volatility))
     share = [0, *np.arange(.05, 1, .05).round(2).tolist(), .98]
-    return {"version": f"{end[:4]}-{len(table)}", "horizon": HORIZON, "trained_through": str(pd.Timestamp(end).date() - pd.Timedelta(days=1)),
-            "drift": round(float((np.expm1(table.outcome) / unit).median()), 4), "typical": short(table[FEATURES].median()),
-            "miss": {"constant": round(float(line.intercept_ + np.log(ratio.mean())), 4),
-                     "weights": dict(zip(MISS, short(line.coef_, 4))), "share": share,
-                     "ratio": [0, *short(np.quantile(ratio / ratio.mean(), share[1:]), 4)]}, "trees": trees}
+    model = {"horizon": HORIZON, "trained_through": str(pd.Timestamp(end).date() - pd.Timedelta(days=1)),
+             "drift": round(float((np.expm1(table.outcome) / unit).median()), 4), "typical": short(table[FEATURES].median()),
+             "miss": {"constant": round(float(line.intercept_ + np.log(ratio.mean())), 4),
+                      "weights": dict(zip(MISS, short(line.coef_, 4))), "share": share,
+                      "ratio": [0, *short(np.quantile(ratio / ratio.mean(), share[1:]), 4)]}, "trees": trees}
+    return {"version": version(end, model), **model}
 
 
 def test(table, forecast):

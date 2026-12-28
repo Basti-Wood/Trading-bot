@@ -11,7 +11,7 @@ This upgrade borrows four ideas from [claude-trading-skills](https://github.com/
 
 Green or red is unchanged: `urteil()` in `stresstest.py` and the values in `risiko.py` still decide. The new numbers only change **how much** is bought, and whether a buy happens at all when the strategy's own trades lose on average.
 
-**These limits do not apply to the Trend-Bot.** It invests its whole share in index funds and has its own, wider limits, listed in [trend-bot.md](trend-bot.md#different-risk-limits).
+**These limits do not apply to the Trend-Bot**, except for the common budget. It invests its whole share in index funds and has its own, wider limits, listed in [trend-bot.md](trend-bot.md#different-risk-limits).
 
 ## How much one buy may spend
 
@@ -23,6 +23,7 @@ Everything is a percentage of the **bot's share** of the money: account value ×
 | Höchstens investiert | 30 % (`MAX_GROSS_FRACTION`) | At most this much of the bot's share invested at the same time |
 | Risiko pro Trade | 1 % (`RISK_PER_TRADE`) | If the stop-loss is hit, the loss is at most this share: amount ≤ share × 1 % ÷ stop distance |
 | Offenes Risiko | 6 % (`PORTFOLIO_HEAT`) | All of the bot's open positions together risk at most this much down to their stops |
+| Freies Geld im Bot-Budget | – | The free cash, but never more than the bot budget minus everything the bots already hold. This one also applies to the Trend-Bot |
 
 With a 5 % stop, 1 % risk allows 20 % in one stock, so the 10 % cap decides. The Prediction-Bot's 15 % stop cuts it to 6.7 %. For example, a $100,000 account with the Trading-Loop at 50 % gives the loop $50,000. One stock gets at most $5,000, and $15,000 may be invested at once.
 

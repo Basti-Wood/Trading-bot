@@ -9,7 +9,7 @@ import time
 import pandas as pd
 
 from . import forecast as forecasting, loop, regime, sizing, streak, trend
-from .allocation import TRADING212_BOTS, allocation, bot_share
+from .allocation import TRADING212_BOTS, allocation, bot_share, free_money
 from .broker import BrokerError
 from .decisions import not_ours
 from .execution import TERMINAL
@@ -192,7 +192,7 @@ class Trading212Engine:
         # A failed/ambiguous protection attempt cannot repeat the same POST.
         # A confirmed canceled/filled predecessor permits a *new* protection intent. Unknown
         # outcomes stay unresolved and never get this retry path.
-        previous = sum(1 for o in self.store.orders(1000) if o["symbol"] == symbol and o.get("type") == "stop"
+        previous = sum(1 for o in self.store.orders(1000, symbol) if o.get("type") == "stop"
                        and o.get("strategy", "loop") == strategy and o["status"] in TERMINAL
                        and o.get("position_generation", "legacy") == book.get(f"position_generation:{symbol}", "legacy"))
         attempted = self.send(symbol, "sell", qty, "stop", f"protect:{book.get(f'loop_owner:{symbol}')}:{qty}:{price}:{previous}",
@@ -275,17 +275,17 @@ class Trading212Engine:
                     self.daily.set(f"prediction_error:{ticker}", {"message": errors[ticker], "at": utcnow()})
                 self.store.set("data_errors", errors)
                 self.daily.set("data_errors", errors)
-            benchmark = frames.get(self.config.trading212_benchmark)
+            name = self.config.trading212_benchmark  # Trading 212 may have renamed it since.
+            benchmark = frames.get(self.store.get("mapping_resolution", {}).get("aliases", {}).get(name, name))
             for ticker, frame in frames.items():
                 try:
                     if benchmark is None:
-                        raise ValueError(f"Keine Kerzen des Vergleichsindex {self.config.trading212_benchmark}")
+                        raise ValueError(f"Keine Kerzen des Vergleichsindex {name}")
                     forecasting.refresh(self.daily_cfg, self.daily, ticker, frame, benchmark)
                 except Exception as exc:
                     self.daily.set(f"prediction_error:{ticker}", {"message": str(exc)[:200], "at": utcnow()})
             if frames:
-                regime.save(self.store, "trading212", regime.posture(self.config, benchmark, frames,
-                                                                     self.config.trading212_benchmark))
+                regime.save(self.store, "trading212", regime.posture(self.config, benchmark, frames, name))
             self.store.set("data_status", {"status": "partial" if frames and errors else "error" if errors else "ready",
                 "loaded": len(frames), "total": total, "sessions": sessions, "at": utcnow()})
             self.store.set("data_errors", errors)
@@ -343,6 +343,10 @@ class Trading212Engine:
         capital = account["equity"] * self.config.trading212_capital_fraction
         return min(capital, self.config.trading212_capital_cap) if self.config.trading212_capital_cap else capital
 
+    def free_money(self, account, positions):
+        """For one purchase."""
+        return free_money(self.store, self.capital(account), account["cash"] * MAX_ORDER, positions)
+
     def share(self, strategy):
         """One book's part of it, from the same dashboard weights as on Alpaca (without the scalper)."""
         return bot_share(self.config, self.root, strategy, among=TRADING212_BOTS)
@@ -358,7 +362,7 @@ class Trading212Engine:
         if not forecast:
             error = self.daily.get(f"prediction_error:{symbol}") or {}
             return {"signal": "HOLD", "reason": error.get("message") or "Wartet auf die erste Prognose"}
-        signal, reason = forecasting.decide(forecast, now)
+        signal, reason = forecasting.decide(self.config, forecast, now)
         return {**forecast, "signal": signal, "reason": reason}
 
     def _risk(self, account, positions, orders, reconciled, now, rules):
@@ -404,7 +408,6 @@ class Trading212Engine:
                 self.broker.cancel(order["id"])
                 acted = True
                 break
-        records = self.store.orders(1000)
         for position in positions:
             symbol = position["symbol"]
             mode = self.store.owner(symbol)
@@ -418,9 +421,9 @@ class Trading212Engine:
             session = self.broker.session_for(symbol, now)
             stop = self.stop_fraction(mode, rules)
             stopped = position["current_price"] <= position["avg_entry_price"] * (1 - stop)
-            failed = any(o["symbol"] == symbol and o.get("type") == "stop" and o["status"] == "rejected"
-                         and o.get("strategy", "loop") == mode and o.get("position_generation", "legacy") ==
-                         book.get(f"position_generation:{symbol}", "legacy") for o in records)
+            failed = any(o.get("type") == "stop" and o["status"] == "rejected" and o.get("strategy", "loop") == mode
+                         and o.get("position_generation", "legacy") == book.get(f"position_generation:{symbol}", "legacy")
+                         for o in self.store.orders(1000, symbol))
             reason = book.get(f"exit_reason:{symbol}")
             if failed:
                 reason = "Trading 212 nimmt den Stop nicht an; die ungeschützten Aktien werden verkauft"
@@ -489,7 +492,7 @@ class Trading212Engine:
                 blocked[ticker] = why
         signals = book.get("signals") or {}
         rows = trend.plan(funds, trend.fresh(signals, day), {t: p["market_value"] for t, p in own.items()},
-                          self.capital(account) * self.share("trend"), account["cash"] * MAX_ORDER, blocked,
+                          self.capital(account) * self.share("trend"), self.free_money(account, positions), blocked,
                           always=not allocation(self.config, self.root)["trend_filter"])
         closed = ("Einstiege sind pausiert" if book.get("halt") or not book.get("entries_enabled", False) else
                   "Tagesverlust-Grenze des Kontos erreicht; heute keine Käufe" if self.store.root.get("broker_loss_halt") else
@@ -611,7 +614,7 @@ class Trading212Engine:
                         stop = self.stop_fraction(mode, rules)
                         plan = sizing.budget(capital=self.capital(account), share=self.share(mode), stop=stop,
                             gross_all=gross, gross_bot=own_gross, open_risk_bot=sizing.open_risk(own, stop),
-                            cash=account["cash"], settings=sizing.settings(self.config, self.root),
+                            cash=self.free_money(account, positions), settings=sizing.settings(self.config, self.root),
                             test=choice.get("test"), size=choice.get("size", 1.),
                             ceiling=regime.ceiling(self.store, "trading212"))
                         book.set(f"sizing:{symbol}", {**plan, "at": utcnow()})
@@ -671,8 +674,12 @@ class Trading212Engine:
             self.store.set("risk_rules", rules)
         safe_rules = rules if rules["ok"] else self.store.get("risk_rules") or {}
         acted, protected = self._risk(account, positions, orders, reconciled, now, safe_rules)
-        configured = mappings(self.config)
         instruments = self.broker.metadata()
+        # The Trend-Bot's funds are built in. It comes first: an error in the mapping file ends the cycle for the others.
+        funds, fund_specs, missing = self.trend_funds(instruments)
+        self.trend_tick(now, funds, fund_specs, missing)
+        acted = self._trend(account, positions, orders, now, funds, fund_specs, ready=reconciled and protected, acted=acted)
+        configured = mappings(self.config)
         blocked = {s for book in self.books.values() for s in book.owned_symbols()}
         blocked.update(o["symbol"] for o in self.store.unresolved_orders())
         # A corporate rename must not turn old confirmed fills into an apparently new,
@@ -688,9 +695,6 @@ class Trading212Engine:
         for book in self.books.values():
             errors = {s: e for s, e in book.get("data_errors", {}).items() if s in specs}
             book.set("data_errors", {**errors, **resolution["errors"]})
-        funds, fund_specs, missing = self.trend_funds(instruments)
-        self.trend_tick(now, funds, fund_specs, missing)
-        acted = self._trend(account, positions, orders, now, funds, fund_specs, ready=reconciled and protected, acted=acted)
         symbols = sorted(set(specs) | set(resolution["errors"])
                          | {p["symbol"] for p in positions if self.store.owner(p["symbol"]) != "trend"})
         modes = ["loop", "daily"] if self.turn % 2 == 0 else ["daily", "loop"]

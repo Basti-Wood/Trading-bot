@@ -108,7 +108,7 @@ def budget(*, capital, share, stop, gross_all, gross_bot, open_risk_bot, cash, s
     ceiling = min(1., max(0., ceiling))
     limits["Höchstens investiert (dieser Bot)"] = bot * settings["gross_fraction"] * ceiling - gross_bot
     limits["Höchstens investiert (alle Bots)"] = capital * settings["gross_fraction"] * ceiling - gross_all
-    limits["Freies Bargeld"] = cash
+    limits["Freies Geld im Bot-Budget"] = cash
     binding = min(limits, key=limits.get)
     amount = max(0., limits[binding])
     return {"amount": amount, "binding": binding, "limits": {k: round(v, 2) for k, v in limits.items()},

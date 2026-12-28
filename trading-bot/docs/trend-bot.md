@@ -28,7 +28,7 @@ That is about four trades a year. Weeks without any trade are normal.
 | S&P 500 | VOO, then SPYM, IVV | SXR8, then VUSA, VUAA, SPYL |
 | Nasdaq 100 | QQQM, then QQQ | XNAS, then SXRV, EQQQ |
 
-The first fund that is available and affordable is bought. The later ones step in when a fund is not tradable on the account, costs more than the free slot, or is already held outside this bot. They also take the rest when a slot was only partly filled, for example because money was still tied up in another bot. Each purchase keeps its own price and stop, and positions are never re-sized.
+The first fund that is available and affordable is bought. The later ones step in when a fund is not tradable on the account, costs more than the free slot, or is already held outside this bot. They also take the rest when a slot was only partly filled, for example because money was still tied up in another bot: all bots together stay within the bot budget. Each purchase keeps its own price and stop, and positions are never re-sized.
 
 The Trading 212 funds are found by ISIN, exchange and currency in your account's own instrument list. They do not have to be in `config/trading212-instruments.json`.
 
@@ -108,7 +108,7 @@ The two accounts are watched separately. A swing of the Trend-Bot's funds also m
 ## Orders
 
 - Purchases are limit orders slightly above the current price. An unfilled one is canceled after 15 minutes and tried again, on Alpaca at most four times per fund and day.
-- After a purchase the bot places one stop order for the whole position. It is good-till-canceled. Alpaca drops such orders after 90 days, and the bot then places a new one.
+- After a purchase the bot places one stop order for the whole position. It is good-till-canceled. Alpaca drops such orders after 90 days, and the bot then places a new one. If Alpaca refuses the stop, the bot tries up to five times a day. The panel says so while a fund has no stop there; the bot then watches the 20 % itself, as long as it is running.
 - To sell, the bot first cancels the stop and then sells at the market. Between fill and stop, and between cancellation and sale, there is no protection at the broker, usually for less than a minute. If a purchase on Alpaca fills only in parts, the stop follows after the rest is canceled, at most 15 minutes later.
 - A stop does not guarantee a price: after an overnight gap the sale can be far lower.
 - While a fund is being sold, nothing else on the same index is bought, even if the sale fills in parts.

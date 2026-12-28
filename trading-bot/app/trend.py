@@ -19,7 +19,7 @@ import time
 import numpy as np
 import pandas as pd
 
-from .allocation import allocation, bot_capital, bot_share
+from .allocation import allocation, bot_capital, bot_share, free_money
 from .broker import Alpaca
 from .execution import Executor
 from .store import utcnow
@@ -281,7 +281,6 @@ class TrendEngine:
 
     def release(self, symbol, orders, now, acted):
         """Give a fund up once two looks at least 15 seconds apart show neither a position nor a purchase."""
-        journal = [o for o in self.store.orders(300) if o["symbol"] == symbol]  # newest first
         if any(o["side"] == "buy" for o in [*(x for x in orders if x["symbol"] == symbol),
                                             *(x for x in self.store.unresolved_orders() if x["symbol"] == symbol)]):
             return acted
@@ -296,7 +295,7 @@ class TrendEngine:
             self.broker.cancel(leftover["id"])  # A stop without shares could otherwise open a short position.
             return True
         index = next((i for i, funds in ALPACA.items() if symbol in funds), None)
-        bought = next((float(o.get("filled_qty") or 0) for o in journal if o["side"] == "buy"), 0)
+        bought = next((float(o.get("filled_qty") or 0) for o in self.store.orders(1000, symbol) if o["side"] == "buy"), 0)
         if index and bought and self.store.get(f"exit:{symbol}") not in (DOWN, HALTED):
             pause(self.store, index, now, symbol, self.store.get(f"exit:{symbol}"))
         for key, value in (("exit", None), ("flat_observed", None), ("owned", False)):
@@ -345,14 +344,18 @@ class TrendEngine:
         account, positions, orders, day = args
         signals = self.store.get("signals") or {}
         pending = {o["symbol"] for o in [*orders, *self.store.unresolved_orders()] if o["side"] == "buy"}
-        capital = bot_capital(self.config, self.store, float(account["equity"])) * bot_share(self.config, self.store)
+        capital = bot_capital(self.config, self.store, float(account["equity"]))
         actions = leaving(self.store, "exit", ALPACA, orders)
         blocked = {**self.obstacles(positions, own, pending, day), **{index: why for index, (_, why) in actions.items()}}
-        rows = plan(ALPACA, fresh(signals, day), {s: float(p["market_value"]) for s, p in own.items()}, capital,
-                    min(float(account["cash"]), float(account["buying_power"])), blocked,
-                    always=not allocation(self.config, self.store)["trend_filter"])
+        rows = plan(ALPACA, fresh(signals, day), {s: float(p["market_value"]) for s, p in own.items()},
+                    capital * bot_share(self.config, self.store),
+                    free_money(self.store, capital, min(float(account["cash"]), float(account["buying_power"])), positions),
+                    blocked, always=not allocation(self.config, self.store)["trend_filter"])
         closed = closed or ("Offene Order-Ergebnisse werden noch abgeglichen" if not reconciled else "Ein Kauf läuft noch" if pending else None)
+        resting = {o["symbol"] for o in orders if o.get("type") == "stop"}
         for row in rows:
+            if not row["sell"] and (bare := [f for f in row["held"] if f not in resting]):
+                row["reason"] += f" · {', '.join(bare)} ohne Stop bei Alpaca, der Bot überwacht den Kurs selbst"
             for fund in row["sell"]:
                 actions[row["index"]] = ("SELL", row["reason"])
                 if trading and not acted:
