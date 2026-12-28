@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 import unittest
 
 from app import loop
-from app.allocation import bot_capital, bot_share, validate
+from app.allocation import BOTS, allocation, bot_capital, bot_share, validate
 from app.broker import BrokerError
 from app.config import Config
 from app.portfolio import PortfolioEngine
@@ -93,12 +93,15 @@ class AllocationTests(TempCase):
             with self.assertRaises(ValueError):
                 validate(bad)
 
-    def test_weights_split_the_budget_and_default_gives_the_prediction_bot_everything(self):
+    def test_weights_split_the_budget_and_default_gives_the_trend_bot_everything(self):
         cfg = replace(self.cfg, trading_mode="daily", coordinated=True)
-        self.assertAlmostEqual(bot_share(cfg, self.store, "daily"), 1.)
-        self.assertEqual(bot_share(cfg, self.store, "loop"), 0)
+        self.assertEqual({bot: bot_share(cfg, self.store, bot) for bot in BOTS}, {"trend": 1, "daily": 0, "loop": 0, "scalp": 0})
+        # Weights saved before the Trend-Bot existed do not count until the user saves new ones.
+        self.store.set("allocation", {"capital_fraction": .5, "capital_cap": 3000, "weights": {"daily": 60, "loop": 40}})
+        self.assertEqual(bot_share(cfg, self.store, "trend"), 1)
+        self.assertTrue(allocation(cfg, self.store)["renewed"])
         # Weights of removed bots in old saved settings are ignored.
-        self.store.set("allocation", {"capital_fraction": .5, "capital_cap": 3000, "weights": {"daily": 60, "daytrade": 20, "loop": 20, "scalp": 20}})
+        self.store.set("allocation", {"capital_fraction": .5, "capital_cap": 3000, "weights": {"trend": 0, "daily": 60, "daytrade": 20, "loop": 20, "scalp": 20}})
         self.assertEqual(bot_capital(cfg, self.store, 10000), 3000)
         self.assertAlmostEqual(bot_share(cfg, self.store, "loop"), .2)
 
@@ -247,9 +250,9 @@ class PortfolioCase(TempCase):
         super().setUp()
         self.folder = make_loop_dir(self.temp.name)
         self.cfg = replace(self.cfg, trading_mode="both", symbols=("SPY",), loop_dir=self.folder)
-        self.store.set("allocation", {"capital_fraction": 1, "capital_cap": 0, "weights": {"daily": 50, "loop": 50}})
+        self.store.set("allocation", {"capital_fraction": 1, "capital_cap": 0, "weights": {"trend": 0, "daily": 50, "loop": 50}})
         self.portfolio = PortfolioEngine(self.cfg, self.store)
-        self.daily, self.loop, self.scalp = self.portfolio.engines
+        self.daily, self.loop, self.scalp, self.trend = self.portfolio.engines
         self.broker = Mock(base="paper")
         self.broker.account.return_value = {"status": "ACTIVE", "equity": "10000", "last_equity": "10000",
                                             "cash": "10000", "buying_power": "10000"}
@@ -266,7 +269,7 @@ class PortfolioCase(TempCase):
             engine.broker = engine.executor.broker = self.broker
             engine.scan_tick = engine.forecast_tick = engine.research_tick = Mock()
             engine.store.set("entries_enabled", True)
-        self.scalp.train_tick = self.scalp.data_tick = Mock()
+        self.scalp.train_tick = self.scalp.data_tick = self.trend.data_tick = Mock()
 
     def activate(self, symbol="AAA", signal="BUY", session="2026-10-15", version="trend_v2", green=True, results=None, keep=False):
         path = add_version(self.folder, version, symbol=symbol)
@@ -299,7 +302,7 @@ class LoopEngineTests(PortfolioCase):
         self.broker.submit.assert_not_called()
         self.assertIn("aktuelle Handelssitzung", self.loop.store.get("forecast:AAA")["reason"])
         self.activate()
-        self.store.set("allocation", {"capital_fraction": 1, "capital_cap": 0, "weights": {"daily": 50, "loop": 0}})
+        self.store.set("allocation", {"capital_fraction": 1, "capital_cap": 0, "weights": {"trend": 0, "daily": 50, "loop": 0}})
         self.portfolio.cycle()
         self.broker.submit.assert_not_called()
         self.assertIn("weight is 0", self.loop.store.get("forecast:AAA")["reason"])
@@ -538,7 +541,7 @@ class PerStockSelectionTests(PortfolioCase):
         client = create_app(self.cfg, self.store).test_client()
         self.assertEqual(client.post('/api/manual/order', json={}, headers={'X-Bot-Control':'dashboard'}).status_code, 404)
         state = client.get('/api/state').get_json()
-        self.assertEqual([s['id'] for s in state['strategies']], ['daily', 'loop', 'scalp'])
+        self.assertEqual([s['id'] for s in state['strategies']], ['trend', 'daily', 'loop', 'scalp'])
         self.assertNotIn('manual', state)
         self.assertNotIn('crypto', state)
         row = state['loop']['stocks'][0]

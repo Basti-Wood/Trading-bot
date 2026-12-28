@@ -8,18 +8,22 @@ import math
 
 from . import sizing
 
-BOTS = ("daily", "loop", "scalp")
-NAMES = {"daily": "Prediction-Bot", "loop": "Trading-Loop", "scalp": "Scalper"}
+BOTS = ("trend", "daily", "loop", "scalp")
+TRADING212_BOTS = ("trend", "daily", "loop")  # the scalper needs minute data and trades on Alpaca only
+NAMES = {"trend": "Trend-Bot", "daily": "Prediction-Bot", "loop": "Trading-Loop", "scalp": "Scalper"}
+DEFAULT_WEIGHTS = {"trend": 100, "daily": 0, "loop": 0, "scalp": 0}
 
 
 def allocation(config, store):
     saved = store.get("allocation") or {}
-    # Without saved settings only the Prediction-Bot has a weight; the others start at 0.
-    weights = {"daily": 100, "loop": 0, "scalp": 0}
-    weights.update({k: v for k, v in (saved.get("weights") or {}).items() if k in BOTS})
+    weights = {k: v for k, v in (saved.get("weights") or {}).items() if k in BOTS}
+    # Weights saved before the Trend-Bot existed do not count: it takes over until the user saves new ones.
+    renewed = bool(weights) and "trend" not in weights
+    weights = {**DEFAULT_WEIGHTS, **({} if renewed else weights)}
     return {"capital_fraction": saved.get("capital_fraction", config.capital_fraction),
             "capital_cap": saved.get("capital_cap", config.capital),
-            "weights": weights, "sizing": sizing.settings(config, store), "saved_at": saved.get("at")}
+            "weights": weights, "renewed": renewed, "trend_filter": saved.get("trend_filter", True),
+            "sizing": sizing.settings(config, store), "saved_at": saved.get("at")}
 
 
 def validate(body):
@@ -39,7 +43,8 @@ def validate(body):
         raise ValueError("Jede Gewichtung muss zwischen 0 und 100 liegen")
     if sum(weights.values()) <= 0:
         raise ValueError("Mindestens ein Bot braucht eine Gewichtung über 0")
-    result = {"capital_fraction": fraction, "capital_cap": cap, "weights": {k: round(v, 1) for k, v in weights.items()}}
+    result = {"capital_fraction": fraction, "capital_cap": cap, "weights": {k: round(v, 1) for k, v in weights.items()},
+              "trend_filter": body.get("trend_filter") is not False}
     cleaned = sizing.validate(body.get("sizing"))
     if cleaned:
         result["sizing"] = cleaned
@@ -60,10 +65,10 @@ def bot_capital(config, store, equity):
     return min(base, current["capital_cap"]) if current["capital_cap"] else base
 
 
-def bot_share(config, store, strategy=None):
-    """This bot's fraction of the bot capital."""
+def bot_share(config, store, strategy=None, among=BOTS):
+    """This bot's fraction of the bot capital; among: the bots that share this account."""
     if not managed(config):
         return config.strategy_fraction
-    weights = allocation(config, store)["weights"]
+    weights = {k: v for k, v in allocation(config, store)["weights"].items() if k in among}
     total = sum(weights.values())
     return weights.get(strategy or config.trading_mode, 0) / total if total else 0.

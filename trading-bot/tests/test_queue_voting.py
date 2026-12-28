@@ -88,7 +88,7 @@ class QueuedOrderTests(DecisionFixture):
         self.assertIn('queued for regular session 2026-10-16', forecast['reason'])
         payload = self.broker.submit.call_args.args[0]
         self.assertEqual((payload['side'], payload['type'], payload['order_class'], payload['time_in_force']),
-                         ('buy', 'limit', 'bracket', 'day'))
+                         ('buy', 'limit', 'bracket', 'gtc'))  # The stop outlives the first evening.
         self.assertFalse(payload['extended_hours'])
         self.assertEqual(payload['limit_price'], '100.20')
         self.assertIn('stop_loss', payload)

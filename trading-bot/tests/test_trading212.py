@@ -53,6 +53,8 @@ class Fixture(unittest.TestCase):
             trading212_key="t212-key", trading212_secret="t212-secret", twelvedata_key="data-key",
             trading212_instruments=self.mapping)
         self.store = Store(self.cfg.data_dir)
+        # The two older books share the account here; test_trend.py covers the Trend-Bot's own book.
+        self.store.set("allocation", {"capital_fraction": 1, "capital_cap": 0, "weights": {"trend": 0, "daily": 50, "loop": 50}})
 
 
 class ApiTests(Fixture):
@@ -216,7 +218,7 @@ class EngineFixture(Fixture):
         self.data.execution_fx.return_value = 1
         self.data.verify.side_effect = MarketData.verify
         self.engine = Trading212Engine(self.cfg, self.store, self.broker, self.data)
-        self.engine.signals_tick = Mock()
+        self.engine.signals_tick = self.engine.trend_tick = Mock()
         record = {"version": "trend_v1", "symbol": "LISTE", "sha256": loop.file_hash(self.folder / "strategien/trend_v1.py")}
         StrategyStore(self.store, "loop").set("loop_strategies", {"trend_v1": record})
         self.engine.store.set("loop_results:trend_v1", {"sha256": record["sha256"], "symbols": {TICKER: {

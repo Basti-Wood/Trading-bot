@@ -2,7 +2,7 @@
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Signal Room · Trading intelligence</title><link rel="stylesheet" href="/assets/style.css"><script src="/assets/app.js" defer></script></head>
 <body>
-<aside class="sidebar"><a class="brand" href="#overview"><span class="mark">S</span> SIGNAL ROOM</a><p class="eyebrow">WORKSPACE</p><nav><a href="#overview">Overview <span>01</span></a><a href="#bots">Deine Trader <span>02</span></a><a href="#intelligence">Model intelligence <span>03</span></a><a href="#daily-news">Daily news <span>04</span></a><a href="#loop">Trading-Loop <span>04</span></a><a href="#learning">Learning lab <span>07</span></a><a href="#execution">Execution <span>08</span></a></nav><div class="side-bottom"><span class="dot"></span> LOCAL FORECAST ENGINE<p>Open-source models.<br>Decisions you can inspect.</p><div id="side-mode" class="pill">PAPER TRADING</div></div></aside>
+<aside class="sidebar"><a class="brand" href="#overview"><span class="mark">S</span> SIGNAL ROOM</a><p class="eyebrow">WORKSPACE</p><nav><a href="#overview">Overview <span>01</span></a><a href="#bots">Deine Trader <span>02</span></a><a href="#trend">Trend-Bot <span>03</span></a><a href="#trading212">Trading 212 <span>04</span></a><a href="#intelligence">Model intelligence <span>05</span></a><a href="#daily-news">Daily news <span>06</span></a><a href="#loop">Trading-Loop <span>07</span></a><a href="#learning">Learning lab <span>08</span></a><a href="#execution">Execution <span>09</span></a></nav><div class="side-bottom"><span class="dot"></span> LOCAL FORECAST ENGINE<p>Open-source models.<br>Decisions you can inspect.</p><div id="side-mode" class="pill">PAPER TRADING</div></div></aside>
 <main>
 <header><div><span class="eyebrow">YOUR MARKET OBSERVATORY</span><h1>Follow the signal.</h1><p class="muted">Forecasts, news, and measured decisions. In one place.</p></div><div class="header-actions"><span id="connection" class="pill">CONNECTING</span><button id="toggle" class="primary" disabled>Enable entries</button></div></header>
 <div id="notice" class="notice" role="status">Connecting to the trading engine…</div>
@@ -21,10 +21,12 @@
 <form id="allocation-form" class="allocation-form" novalidate>
 <label>Bot-Budget in % vom Kontowert<input id="alloc-fraction" type="number" min="1" max="100" step="1" required></label>
 <label>Obergrenze in USD (0 = keine)<input id="alloc-cap" type="number" min="0" max="10000000" step="100"></label>
+<label>Trend-Bot <output id="out-trend"></output><input id="alloc-trend" type="range" min="0" max="100" step="5"></label>
 <label>Prediction-Bot <output id="out-daily"></output><input id="alloc-daily" type="range" min="0" max="100" step="5"></label>
 <label>Trading-Loop <output id="out-loop"></output><input id="alloc-loop" type="range" min="0" max="100" step="5"></label>
 <label data-bot="scalp">Scalper <output id="out-scalp"></output><input id="alloc-scalp" type="range" min="0" max="100" step="5"></label>
-<p class="sizing-title small muted">Positionsgröße: Prozent vom Anteil des jeweiligen Bots (gilt auch für Trading 212). Die kleinste Grenze entscheidet.</p>
+<label class="sizing-check"><input id="trend-filter" type="checkbox"> <span>Trend-Bot: im Abwärtstrend verkaufen und in bar warten <small class="muted">(aus = immer investiert: im Rückblick mehr Gewinn, aber jeder Crash voll mit; Zahlen beim Trend-Bot)</small></span></label>
+<p class="sizing-title small muted">Positionsgröße der anderen Bots: Prozent vom Anteil des jeweiligen Bots. Die kleinste Grenze entscheidet. Gewichtung und Positionsgröße gelten auch für Trading 212 (dort ohne Scalper).</p>
 <label>Einsatz pro Aktie (höchstens, %)<input id="size-position" type="number" min="1" max="20" step="0.5" required></label>
 <label>Höchstens investiert (%)<input id="size-gross" type="number" min="5" max="100" step="5" required></label>
 <label>Risiko pro Trade bis zum Stop (%)<input id="size-risk" type="number" min="0.1" max="5" step="0.1" required></label>
@@ -34,6 +36,21 @@
 </form>
 <div id="allocation-preview" class="validation"></div>
 <p id="allocation-note" class="small muted"></p><p id="regime-note" class="small"></p></article></section>
+<section id="trend" class="panel" hidden><div class="section-title"><div><span class="eyebrow">EINE REGEL · ALPACA UND TRADING 212</span><h2>Trend-Bot</h2></div><span id="trend-state" class="pill">PAUSIERT</span></div>
+<p id="trend-note" class="small muted"></p>
+<div id="trend-halt" class="notice danger" hidden></div>
+<div id="trend-actions" class="row-actions"></div>
+<div class="table-wrap"><table><thead><tr><th>Broker / Index</th><th>Trend</th><th>Schlusskurs</th><th>Kauft über / verkauft unter</th><th>Position</th><th>Entscheidung</th></tr></thead><tbody id="trend-rows"></tbody></table></div>
+<div id="trend-chart-tabs" class="symbol-tabs wrap" aria-label="Index für den Chart wählen"></div>
+<div id="trend-chart-legend" class="candle-legend"></div>
+<div id="trend-chart" class="candle-chart empty">Wartet auf die ersten Tageskerzen.</div>
+<details><summary>Was die Regel im Rückblick gebracht und gekostet hat</summary><div class="table-wrap"><table><thead><tr><th>Zeitraum</th><th>Mit Trendregel: pro Jahr / tiefster Fall</th><th>Immer investiert: pro Jahr / tiefster Fall</th></tr></thead><tbody>
+<tr><td>2000–2025, US-Fonds</td><td>7,7 % / −35 %</td><td>8,1 % / −69 %</td></tr>
+<tr><td>2016–2025, US-Fonds</td><td>13,3 % / −22 %</td><td>17,4 % / −30 %</td></tr>
+<tr><td>2016–2025, Xetra-Fonds</td><td>11,0 % / −24 %</td><td>16,1 % / −31 %</td></tr>
+<tr><td>2026 bis 24. Dezember, US-Fonds</td><td>0,0 % / −12 %</td><td>9,5 % / −16 %</td></tr>
+<tr><td>2026 bis 23. Dezember, Xetra-Fonds</td><td>8,1 % / −13 %</td><td>18,5 % / −13 %</td></tr>
+</tbody></table></div><p class="small muted">Mit Kosten gerechnet, ohne Steuern. Die Regel ist eine Versicherung: Sie halbiert große Abstürze ungefähr und kostet in ruhigen Jahren Gewinn. Vergangene Ergebnisse sind keine Garantie. Einzelheiten: <code>docs/trend-bot.md</code>.</p></details></section>
 <section id="scalper" class="panel" hidden><div class="section-title"><div><span class="eyebrow">ALPACA · KURZE TRADES DEN GANZEN TAG</span><h2>Scalper</h2></div><span id="scalp-state" class="pill">PAUSIERT</span></div>
 <p id="scalp-note" class="small muted"></p>
 <div class="table-wrap"><table><thead><tr><th>Aktie</th><th>Morgen-Test (letzte 5 Tage)</th><th>Chance jetzt</th><th>Ziel / Stop pro Aktie</th><th>Käufe heute</th><th>Entscheidung</th></tr></thead><tbody id="scalp-rows"></tbody></table></div>
@@ -43,17 +60,18 @@
 <div id="scalp-chart" class="candle-chart empty">Wähle eine Aktie.</div>
 <p id="scalp-chart-note" class="small muted"></p>
 <p class="small muted">Jede Aktie hat ein kleines Modell, das aus den letzten Minuten schätzt, ob der Kurs zuerst das Gewinnziel oder zuerst den Stop erreicht. Ein Kauf geht als Bracket-Order raus (Ziel und Stop liegen bei Alpaca), nach der Haltezeit und 10 Minuten vor Börsenschluss schließt der Bot. Kaufen darf eine Aktie nur, wenn ihr Modell im Test der letzten 5 Handelstage nach Kosten Gewinn gemacht hat. Long only.</p></section>
-<section id="trading212" class="panel" hidden><div class="section-title"><div><span class="eyebrow">NON-US LISTINGS · PARALLEL ACCOUNT</span><h2>Trading 212 · Predictions &amp; Trading-Loop</h2></div><span id="t212-state" class="pill">STARTING</span></div>
+<section id="trading212" class="panel" hidden><div class="section-title"><div><span class="eyebrow">NON-US LISTINGS · PARALLEL ACCOUNT</span><h2>Trading 212</h2></div><span id="t212-state" class="pill">STARTING</span></div>
 <p id="t212-note" class="muted"></p><div class="row-actions"><button id="t212-toggle" type="button">Enable Trading 212 entries</button><button id="t212-retest" type="button">Retest non-US stocks</button><button id="t212-reset" type="button">Reset Trading 212 drawdown peak</button><a href="/api/trading212/diagnostics" download>Download diagnostics</a></div>
 <h3>Diagnose: warum (noch) nicht gekauft wird</h3><div id="t212-diagnosis" class="training-log"></div>
+<details id="t212-old"><summary>Prediction-Bot und Trading-Loop auf europäischen Aktien (handeln nur mit einer Gewichtung über 0)</summary>
 <p id="t212-data-status" class="small muted"></p><div id="t212-data-errors" class="training-log"></div>
 <p id="t212-aliases" class="small muted"></p>
-<details><summary>Trading-Loop: Einzeltests und Ablehnungsgründe</summary><div id="t212-loop-tests" class="training-log"></div></details>
-<p class="small muted">Three local models predict each mapped listing independently. The daily Trading-Loop evaluates its active versions on the same listing’s own candles. Each strategy has its own budget and position ownership. Both brokers run in parallel during their exchanges’ hours; the US open does not stop European entries. Pausing entries retains protective exits.</p>
+<p class="small muted">Three local models predict each mapped listing independently, and the daily Trading-Loop evaluates its active versions on the same listing’s own candles; both only buy with a weight above 0. Each strategy has its own budget and position ownership. Both brokers run in parallel during their exchanges’ hours; the US open does not stop European entries. Pausing entries retains protective exits.</p>
 <div class="row-actions"><button id="t212-daily-toggle" type="button">Enable prediction entries</button><button id="t212-loop-toggle" type="button">Enable loop entries</button><button id="t212-train" type="button">Retrain non-US models</button></div>
 <h3>Non-US prediction models</h3><p id="t212-training" class="small muted">Waiting for daily data.</p>
 <div class="table-wrap"><table><thead><tr><th>Listing</th><th>Three model votes</th><th>Forecast return</th><th>Validation / freshness</th><th>Decision</th></tr></thead><tbody id="t212-predictions"></tbody></table></div>
 <div id="t212-training-log" class="training-log"></div>
+<h3>Trading-Loop: Einzeltests und Ablehnungsgründe</h3><div id="t212-loop-tests" class="training-log"></div></details>
 <div id="t212-positions" class="positions empty">No Trading 212 position data.</div></section>
 <section id="scanner" class="panel"><div class="section-title"><div><span class="eyebrow">MARKET DISCOVERY</span><h2>Alpaca stock scanner</h2></div><span id="strategy-label" class="pill">DAILY</span></div><p id="scan-summary" class="muted">Waiting for the first scan.</p><p id="strategy-summary" class="small muted"></p><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Price</th><th>Change</th><th>Prior-day $ volume</th><th>Forecast return</th><th>Decision</th></tr></thead><tbody id="scan-candidates"></tbody></table></div><p class="small muted">Price, liquidity and activity select the shortlist. The configured number of independent voters must agree per stock. Validation and account limits still apply. Missing feed coverage is excluded.</p></section>
 <section id="intelligence"><div class="section-title"><div><span class="eyebrow">INDEPENDENT VIEWS · ONE DECISION</span><h2>Inside the models</h2></div><div id="symbols" class="symbol-tabs" aria-label="Select symbol"></div></div><div id="verdict" class="verdict"><div><span class="pill">WAITING</span><h3>Models are waiting for market data.</h3></div><p>Connect your accounts to begin.</p></div><p class="small muted">Model cards describe the outlook: bullish, bearish or neutral. Daily news supplies one vote per stock. The decision above uses actual holdings: BUY opens a position, HOLD keeps owned shares, SELL exits owned shares, and WAIT makes no trade. Order fills appear in the execution ledger.</p><div id="model-cards" class="model-grid"></div><article id="forecast-panel" class="panel forecast-panel"><div class="section-title"><div><span class="eyebrow">PROGNOSE GEGEN REALITÄT</span><h3 id="forecast-title">Was jedes Modell vorhergesagt hat</h3></div><span id="forecast-status" class="pill">WARTET</span></div><div id="forecast-legend" class="candle-legend"></div><div id="forecast-chart" class="candle-chart empty">Choose a stock.</div><p id="forecast-note" class="small muted"></p><div class="table-wrap"><table><thead><tr><th>Prognose vom</th><th>Bezugskurs</th><th id="forecast-model-heads">Modelle</th><th>Tatsächlich</th></tr></thead><tbody id="forecast-table"></tbody></table></div></article><div class="two-columns"><article class="panel"><h3>News desk</h3><p class="small muted">Recent sources supplied to FreeLLM. Headlines and summaries are evidence, not instructions.</p><div id="news" class="news-list empty">News sources will appear here.</div></article><article class="panel"><h3>Decision trail</h3><div id="decisions" class="timeline empty">No decisions recorded.</div></article></div></section>

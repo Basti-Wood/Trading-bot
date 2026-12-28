@@ -186,10 +186,11 @@ class WorkerRecoveryTests(EngineFixture):
 
     def test_data_error_is_visible_even_without_a_buy_signal(self):
         self.engine.store.set("loop_results:trend_v1", {})
-        for book in self.engine.books.values():
+        books = (self.engine.store, self.engine.daily)
+        for book in books:
             book.set("data_errors", {TICKER: "missing Thursday candle"})
         self.engine.cycle(NOW)
-        for book in self.engine.books.values():
+        for book in books:
             self.assertEqual(book.get(f"forecast:{TICKER}")["reason"], "missing Thursday candle")
         self.broker.submit.assert_not_called()
 

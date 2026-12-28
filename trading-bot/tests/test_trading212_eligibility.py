@@ -174,6 +174,16 @@ class ConsensusValidationTests(Fixture):
         self.assertTrue(meta["eligible"])
         self.assertNotEqual(meta["version"], "research")
 
+    def test_expired_or_unvalidated_models_are_replaced_even_by_an_unvalidated_one(self):
+        # Before, such a stock stayed on "Model expired; awaiting retraining" for good after a week.
+        now = pd.Timestamp.now(tz="UTC")
+        for eligible, age_days, replaced in ((False, 1, True), (True, 8, True), (True, 1, False)):
+            with self.subTest(eligible=eligible, age_days=age_days), patch("app.models.load_bundle", return_value={
+                    "trained_through": "2020-01-01", "models": {"any": Mock(predict=lambda rows: np.zeros(len(rows)))}}):
+                _, _, meta = self.fitted(correct=(False, False, True), old={
+                    "eligible": eligible, "created_at": (now - pd.Timedelta(days=age_days)).isoformat()})
+                self.assertEqual(meta["version"] != "research", replaced)
+
     def test_vote_and_risk_settings_invalidate_old_trading212_validation(self):
         cfg, _ = context(self.cfg, "daily")
         for changes in ({"trading212_min_votes": 3}, {"min_trades": 8}, {"max_drawdown": .1}):
