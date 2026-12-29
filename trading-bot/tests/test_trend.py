@@ -1,5 +1,6 @@
 """Trend-Bot: one rule on both brokers, run through the real engines against in-memory accounts."""
 from dataclasses import replace
+import json
 import unittest
 from unittest.mock import Mock
 
@@ -7,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from app import trend
-from app.allocation import validate
+from app.allocation import free_money, validate
 from app.broker import BrokerError
 from app.portfolio import PortfolioEngine
 from app.trading212_engine import Trading212Engine
@@ -337,6 +338,99 @@ class AlpacaTests(TempCase):
         self.go(12)
         self.assertEqual(self.stops(), {"VOO": (8, 480), "QQQM": (19, 200)})
 
+    def test_no_second_stop_while_the_first_ones_fate_is_unknown(self):
+        real, look, sent = self.broker.submit, self.broker.order, []
+        def lost(payload):
+            if payload["type"] != "stop":
+                return real(payload)
+            sent.append(payload["symbol"])
+            raise BrokerError("Alpaca request failed; order outcome may need reconciliation")
+        self.broker.submit = lost
+        self.broker.order = Mock(side_effect=BrokerError("Alpaca returned HTTP 503", 503))
+        self.go()
+        self.assertEqual(sent, ["VOO"])  # Otherwise the day's five attempts would be gone within minutes.
+        self.broker.submit, self.broker.order = real, look
+        self.go()
+        self.assertEqual(self.stops(), {"VOO": (8, 480), "QQQM": (19, 200)})
+
+    def test_a_stop_that_was_accepted_without_an_answer_stays_the_only_one(self):
+        real, look, found, late = self.broker.submit, self.broker.open_orders, self.broker.order, []
+        def silent(payload):
+            reply = real(payload)
+            if payload["type"] == "stop" and not late:
+                late.append(reply["id"])
+                raise BrokerError("Alpaca request failed; order outcome may need reconciliation")
+            return reply
+        def order(client_id):
+            if late and found(client_id)["id"] == late[0]:
+                raise BrokerError("not found", 404)
+            return found(client_id)
+        self.broker.submit, self.broker.order = silent, order
+        self.broker.open_orders = lambda: [o for o in look() if o["id"] not in late]
+        self.go(3)
+        late[:] = ["visible from now on"]
+        self.go()
+        self.assertEqual([o["symbol"] for o in self.broker.orders if o["type"] == "stop"], ["VOO", "QQQM"])
+        self.assertEqual(self.stops(), {"VOO": (8, 480), "QQQM": (19, 200)})
+
+    def test_a_refused_stop_is_shown_and_watched_by_the_bot(self):
+        real = self.broker.submit
+        def picky(payload):
+            if payload["type"] == "stop" and payload["symbol"] == "VOO":
+                raise BrokerError("Alpaca returned HTTP 403 for POST /v2/orders", 403)
+            return real(payload)
+        self.broker.submit = picky
+        self.go(12)
+        self.assertEqual((self.held(), set(self.stops())), ({"VOO": 8, "QQQM": 19}, {"QQQM"}))
+        self.assertIn("VOO ohne Stop bei Alpaca", self.row(SP)["reason"])
+        self.assertNotIn("ohne Stop", self.row(NDX)["reason"])
+        self.broker.move("VOO", 479)
+        self.go()
+        self.assertEqual(self.held(), {"QQQM": 19})
+        self.assertIsNotNone(self.bot.store.get(f"pause:{SP}"))
+
+    def test_a_fund_can_be_sold_twice_on_one_day(self):
+        rule = lambda on: self.store.set("allocation", {"weights": {"trend": 100}, "trend_filter": on})
+        self.go()
+        self.day("2026-10-16T14:00:00Z", False, True)
+        self.assertEqual(self.held(), {"QQQM": 19})
+        rule(False)
+        self.go()
+        self.assertEqual(self.held(), {"QQQM": 19, "VOO": 8})
+        rule(True)
+        self.go()
+        self.assertEqual(self.held(), {"QQQM": 19})
+
+    def test_a_stop_out_after_hundreds_of_other_orders_still_pauses(self):
+        self.go()
+        with self.store.db() as db:
+            db.executemany("INSERT INTO orders VALUES (?,?,?)", ((f"other-{n}", f"2026-12-31T{n:05}", json.dumps(
+                {"symbol": "AAA", "side": "buy", "status": "canceled", "strategy": "scalp"})) for n in range(2000)))
+        self.broker.at("2026-10-16T14:00:00Z")
+        self.broker.move("VOO", 470)
+        self.go()
+        self.assertEqual(self.bot.store.get(f"pause:{SP}"), "2026-11-13")
+
+    def test_all_bots_together_stay_within_the_budget(self):
+        self.store.set("allocation", {"capital_fraction": .3, "weights": {"trend": 100}})
+        self.broker.held["AAA"], self.broker.cash = [20., 100.], 8000.
+        self.store.set_owned("AAA", "daily", True)  # A bot whose weight is 0 by now still holds 2,000 of the 3,000.
+        self.go(12)
+        self.assertEqual(self.held(), {"AAA": 20, "VOO": 1, "SPYM": 4})
+        self.assertIn("Zu wenig freies Geld", self.row(NDX)["reason"])
+        del self.broker.held["AAA"]
+        self.broker.cash += 2000
+        self.store.set_owned("AAA", "daily", False)
+        self.go(12)
+        self.assertEqual(self.held(), {"VOO": 1, "SPYM": 4, "QQQM": 5})
+
+    def test_only_what_the_bots_hold_counts_towards_their_budget(self):
+        self.broker.held.update({"AAA": [20., 100.], "VOO": [1., 600.]})
+        self.assertEqual(free_money(self.store, 3000, 1e6, self.broker.positions()), 3000)
+        self.store.set_owned("VOO", "trend", True)
+        self.assertEqual(free_money(self.store, 3000, 1e6, self.broker.positions()), 2400)
+        self.assertEqual(free_money(self.store, 3000, 500, self.broker.positions()), 500)
+
     def test_the_funds_do_not_use_up_the_other_bots_limit(self):
         self.store.set("allocation", {"weights": {"trend": 50, "daily": 50}})
         self.go()
@@ -464,6 +558,38 @@ class Trading212Tests(TempCase):
         self.assertEqual(set(self.held()), {"XNASd_EQ"})
         self.assertIn("SXR8, VUSA, VUAA, SPYL", self.row(SP)["reason"])
 
+    def test_a_slow_sale_is_waited_for(self):
+        self.go()
+        match, self.broker.match = self.broker.match, lambda: None  # The exchange interrupts trading: nothing is filled.
+        self.day("2026-10-16T08:00Z", False, True)
+        self.assertEqual([(o["type"], o["status"]) for o in self.broker.orders if o["symbol"] == "SXR8d_EQ"],
+                         [("limit", "filled"), ("stop", "canceled"), ("market", "new")])
+        self.broker.match = match
+        match()
+        self.go()
+        self.assertEqual(self.held(), {"XNASd_EQ": 81})
+
+    def test_a_refused_sale_is_tried_again_but_not_in_every_round(self):
+        self.go()
+        submit, refused = self.broker.submit, []
+
+        def refuse(symbol, side, qty, *, kind, price=None):
+            if kind != "market":
+                return submit(symbol, side, qty, kind=kind, price=price)
+            refused.append(self.broker.now)
+            raise BrokerError("refused", 400)
+        self.broker.submit = refuse
+        self.day("2026-10-16T08:00Z", False, True)
+        self.go(12)
+        self.assertEqual(len(refused), 4)
+        self.broker.now += pd.Timedelta(minutes=15)
+        self.go(12)
+        self.assertEqual(len(refused), 5)
+        self.broker.submit = submit
+        self.broker.now += pd.Timedelta(minutes=15)
+        self.go()
+        self.assertEqual(self.held(), {"XNASd_EQ": 81})
+
     def test_a_bad_day_and_a_pause_block_purchases_but_not_the_sale(self):
         self.signal(True, None)
         self.go()
@@ -508,6 +634,34 @@ class Trading212Tests(TempCase):
         self.go()
         self.assertEqual(set(self.held()), {"VUSAd_EQ", "XNASd_EQ"})
         self.assertEqual([o["symbol"] for o in self.store_orders("rejected")], ["SXR8d_EQ"])
+
+    def test_a_broken_mapping_file_stops_only_the_other_bots(self):
+        self.cfg.trading212_instruments.write_text("{ broken")
+        for _ in range(6):
+            with self.assertRaises(BrokerError):  # The engine shows it as its error.
+                self.engine.cycle(self.broker.now)
+        self.assertEqual(self.held(), {"SXR8d_EQ": 6, "XNASd_EQ": 81})
+        self.assertEqual(self.stops(), {"SXR8d_EQ": (6, 560), "XNASd_EQ": (81, 48)})
+
+    def test_all_bots_together_stay_within_the_budget(self):
+        self.engine.config = replace(self.cfg, trading212_capital_fraction=.3)
+        sap = {"symbol": "SAP", "mic": "XETR", "currency": "EUR", "isin": "DE0007164600"}
+        self.broker.listings.update(FakeTrading212({"SAPd_EQ": sap}, {}).listings)
+        self.broker.prices["SAPd_EQ"], self.broker.cash = 100., 7000.
+        self.broker.held["SAPd_EQ"] = [30., 100.]  # The user added 10 shares by hand: only the bot's 20 count.
+        self.engine.daily.reserve_order("sap", {"symbol": "SAPd_EQ", "side": "buy", "qty": 20, "filled_qty": 20, "type": "limit",
+                                                "status": "filled", "strategy": "daily", "position_generation": "sap"})
+        self.engine.daily.set("position_generation:SAPd_EQ", "sap")
+        self.go(12)
+        self.assertEqual(self.held(), {"SAPd_EQ": 30, "SXR8d_EQ": 1})
+
+    def test_restart_pauses_purchases_and_keeps_the_positions(self):
+        self.go()
+        Trading212Engine(self.cfg, self.store, self.broker, FakeCandles(self.broker))
+        self.assertFalse(self.book.get("entries_enabled"))
+        sent = len(self.broker.orders)
+        self.go()
+        self.assertEqual((len(self.broker.orders), set(self.held())), (sent, {"SXR8d_EQ", "XNASd_EQ"}))
 
     def test_the_scalper_weight_does_not_count_here(self):
         self.store.set("allocation", {"weights": {"trend": 50, "scalp": 50}})

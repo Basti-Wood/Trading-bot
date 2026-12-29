@@ -67,9 +67,10 @@ def features(bars, index):
     close, log = bars.close, np.log(bars.close)
     move, span = log.diff(), np.log(bars.high / bars.low)
     usual = move.rolling(60).std().clip(lower=.004)
-    # A holiday in only one of the two places is bridged for up to three days.
-    market = market_state(index).set_axis(dates(index)).reindex(dates(bars)).ffill(limit=3).set_axis(bars.index)
-    index_move = market.pop("market").fillna(0)
+    # On a day without a candle of the index (a holiday there) it did not move, and its state is carried over, for up
+    # to three days.
+    market = market_state(index).set_axis(dates(index)).reindex(dates(bars)).set_axis(bars.index)
+    index_move, market = market.pop("market").fillna(0), market.ffill(limit=3)
     beta = (move.rolling(120).cov(index_move) / index_move.rolling(120).var()).clip(-1, 4)
     night, up, size = np.log(bars.open / close.shift(1)), move.clip(lower=0), move.abs()
 
@@ -207,10 +208,11 @@ def refresh(config, store, symbol, bars, index):
     store.set(f"prediction_error:{symbol}", None)
 
 
-def problem(forecast, now):
+def problem(config, forecast, now):
     """Why a stored forecast must not be used, or None."""
-    if forecast.get("model_version") != MODEL["version"]:
-        return "Neues Modell; die nächste Prognose folgt"
+    made_with = forecast.get("model_version"), forecast.get("min_edge"), forecast.get("margin")
+    if made_with != (MODEL["version"], config.prediction_min_edge, config.prediction_error_margin):
+        return "Neues Modell oder neue Einstellungen; die nächste Prognose folgt"
     try:
         age = (pd.Timestamp(now) - pd.Timestamp(forecast["bar_at"])).total_seconds()
     except (KeyError, TypeError, ValueError):
@@ -222,9 +224,9 @@ def percent(value, digits=2):
     return f"{value * 100:+.{digits}f} %".replace(".", ",")
 
 
-def decide(forecast, now, news="HOLD"):
+def decide(config, forecast, now, news="HOLD"):
     """(BUY, SELL or HOLD, reason). News can only stop a purchase, never start a trade."""
-    if stale := problem(forecast, now):
+    if stale := problem(config, forecast, now):
         return "HOLD", stale
     signal, edge = forecast["forecast_signal"], percent(forecast["edge"])
     if signal == "SELL":

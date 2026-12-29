@@ -111,9 +111,11 @@ class Store:
             row = db.execute("SELECT body FROM orders WHERE client_id=?", (client_id,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def orders(self, limit=100):
+    def orders(self, limit=100, symbol=None):
+        """Newest first. Name the symbol when looking for one position's orders: other bots may have sent hundreds since."""
         with self.db() as db:
-            rows = db.execute("SELECT client_id,at,body FROM orders ORDER BY at DESC LIMIT ?", (limit,)).fetchall()
+            rows = db.execute("SELECT client_id,at,body FROM orders WHERE ? IS NULL OR json_extract(body,'$.symbol')=? "
+                              "ORDER BY at DESC LIMIT ?", (symbol, symbol, limit)).fetchall()
         return [{"client_id": cid, "at": at, **json.loads(body)} for cid, at, body in rows]
 
     def unresolved_orders(self):

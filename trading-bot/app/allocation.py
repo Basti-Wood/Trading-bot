@@ -65,6 +65,11 @@ def bot_capital(config, store, equity):
     return min(base, current["capital_cap"]) if current["capital_cap"] else base
 
 
+def free_money(store, capital, cash, positions):
+    """What a purchase may spend: all bots together stay within their common budget, whichever of them holds the rest."""
+    return min(cash, capital - sum(abs(float(p["market_value"])) for p in positions if store.owner(p["symbol"])))
+
+
 def bot_share(config, store, strategy=None, among=BOTS):
     """This bot's fraction of the bot capital; among: the bots that share this account."""
     if not managed(config):

@@ -297,7 +297,7 @@ class Engine:
             signal, reason = forecast["signal"], forecast.get("reason", "")
         else:
             news = news_vote(forecast, self.store.get(f"research:{forecast['symbol']}"), now)
-            signal, reason = forecasting.decide(forecast, now, news)
+            signal, reason = forecasting.decide(self.config, forecast, now, news)
         if signal != "BUY":
             return signal, reason
         if self.config.loop and self.store.get("halt"):
