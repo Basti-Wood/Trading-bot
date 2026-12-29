@@ -558,6 +558,38 @@ class Trading212Tests(TempCase):
         self.assertEqual(set(self.held()), {"XNASd_EQ"})
         self.assertIn("SXR8, VUSA, VUAA, SPYL", self.row(SP)["reason"])
 
+    def test_a_slow_sale_is_waited_for(self):
+        self.go()
+        match, self.broker.match = self.broker.match, lambda: None  # The exchange interrupts trading: nothing is filled.
+        self.day("2026-10-16T08:00Z", False, True)
+        self.assertEqual([(o["type"], o["status"]) for o in self.broker.orders if o["symbol"] == "SXR8d_EQ"],
+                         [("limit", "filled"), ("stop", "canceled"), ("market", "new")])
+        self.broker.match = match
+        match()
+        self.go()
+        self.assertEqual(self.held(), {"XNASd_EQ": 81})
+
+    def test_a_refused_sale_is_tried_again_but_not_in_every_round(self):
+        self.go()
+        submit, refused = self.broker.submit, []
+
+        def refuse(symbol, side, qty, *, kind, price=None):
+            if kind != "market":
+                return submit(symbol, side, qty, kind=kind, price=price)
+            refused.append(self.broker.now)
+            raise BrokerError("refused", 400)
+        self.broker.submit = refuse
+        self.day("2026-10-16T08:00Z", False, True)
+        self.go(12)
+        self.assertEqual(len(refused), 4)
+        self.broker.now += pd.Timedelta(minutes=15)
+        self.go(12)
+        self.assertEqual(len(refused), 5)
+        self.broker.submit = submit
+        self.broker.now += pd.Timedelta(minutes=15)
+        self.go()
+        self.assertEqual(self.held(), {"XNASd_EQ": 81})
+
     def test_a_bad_day_and_a_pause_block_purchases_but_not_the_sale(self):
         self.signal(True, None)
         self.go()
@@ -615,12 +647,13 @@ class Trading212Tests(TempCase):
         self.engine.config = replace(self.cfg, trading212_capital_fraction=.3)
         sap = {"symbol": "SAP", "mic": "XETR", "currency": "EUR", "isin": "DE0007164600"}
         self.broker.listings.update(FakeTrading212({"SAPd_EQ": sap}, {}).listings)
-        self.broker.prices["SAPd_EQ"], self.broker.held["SAPd_EQ"], self.broker.cash = 100., [20., 100.], 8000.
+        self.broker.prices["SAPd_EQ"], self.broker.cash = 100., 7000.
+        self.broker.held["SAPd_EQ"] = [30., 100.]  # The user added 10 shares by hand: only the bot's 20 count.
         self.engine.daily.reserve_order("sap", {"symbol": "SAPd_EQ", "side": "buy", "qty": 20, "filled_qty": 20, "type": "limit",
                                                 "status": "filled", "strategy": "daily", "position_generation": "sap"})
         self.engine.daily.set("position_generation:SAPd_EQ", "sap")
         self.go(12)
-        self.assertEqual(self.held(), {"SAPd_EQ": 20, "SXR8d_EQ": 1})
+        self.assertEqual(self.held(), {"SAPd_EQ": 30, "SXR8d_EQ": 1})
 
     def test_restart_pauses_purchases_and_keeps_the_positions(self):
         self.go()

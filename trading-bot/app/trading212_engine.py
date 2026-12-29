@@ -12,7 +12,7 @@ from . import forecast as forecasting, loop, regime, sizing, streak, trend
 from .allocation import TRADING212_BOTS, allocation, bot_share, free_money
 from .broker import BrokerError
 from .decisions import not_ours
-from .execution import TERMINAL
+from .execution import FAILED, TERMINAL
 from .store import Store, StrategyStore, utcnow
 from .trading212 import Trading212, currency, market_data, mappings, number, resolve_mappings
 
@@ -144,7 +144,7 @@ class Trading212Engine:
                     and r.get("position_generation", "legacy") == generation)
         return max(0., total)
 
-    def close(self, position, orders, reason, strategy="loop"):
+    def close(self, position, orders, reason, now, strategy="loop"):
         book = self.books[strategy]
         symbol = position["symbol"]
         owned = self.owned_quantity(symbol, strategy)
@@ -156,16 +156,21 @@ class Trading212Engine:
         outstanding = [o for o in orders if o["symbol"] == symbol]
         if outstanding:
             for order in outstanding:
-                if order["id"] in own_orders and order["status"] != "pending_cancel":
+                if order["id"] in own_orders and order["type"] != "market" and order["status"] != "pending_cancel":
                     self.broker.cancel(order["id"])
                     return True
-            return False  # Wait for confirmed cancellation; never cancel a user's order.
+            return False  # Wait for the running sale or the confirmed cancellation; never cancel a user's order.
         qty = min(position["qty"], position["available_qty"], owned)
         if qty <= 0:
             return False
         book.set(f"exit_reason:{symbol}", reason)
-        # One intent per currently observed owned quantity. Unknown outcomes never resubmit.
-        return self.send(symbol, "sell", qty, "market", f"exit:{book.get(f'loop_owner:{symbol}')}:{owned}", strategy=strategy)
+        # One intent per currently observed owned quantity. Unknown outcomes never resubmit. A sale that was refused or
+        # canceled is tried again: three times at once, then every quarter of an hour.
+        failed = sum(1 for o in self.store.orders(1000, symbol) if o.get("type") == "market" and o["status"] in FAILED
+                     and o.get("strategy", "loop") == strategy
+                     and o.get("position_generation", "legacy") == book.get(f"position_generation:{symbol}", "legacy"))
+        again = f":{failed if failed < 3 else now.floor('15min').isoformat()}" if failed else ""
+        return self.send(symbol, "sell", qty, "market", f"exit:{book.get(f'loop_owner:{symbol}')}:{owned}{again}", strategy=strategy)
 
     def protect(self, position, orders, stop_fraction, strategy="loop"):
         book = self.books[strategy]
@@ -344,8 +349,10 @@ class Trading212Engine:
         return min(capital, self.config.trading212_capital_cap) if self.config.trading212_capital_cap else capital
 
     def free_money(self, account, positions):
-        """For one purchase."""
-        return free_money(self.store, self.capital(account), account["cash"] * MAX_ORDER, positions)
+        """For one purchase. Shares that the user added to a bot's position by hand are not the bots'."""
+        own = [{**p, "market_value": p["market_value"] * min(1., self.owned_quantity(p["symbol"], owner) / p["qty"])}
+               for p in positions if p["qty"] > 0 and (owner := self.store.owner(p["symbol"])) in self.books]
+        return free_money(self.store, self.capital(account), account["cash"] * MAX_ORDER, own)
 
     def share(self, strategy):
         """One book's part of it, from the same dashboard weights as on Alpaca (without the scalper)."""
@@ -438,7 +445,7 @@ class Trading212Engine:
             if reason:
                 book.set(f"exit_reason:{symbol}", reason)
                 if session["open"] and not acted and reconciled:
-                    acted = self.close(position, orders, reason, mode)
+                    acted = self.close(position, orders, reason, now, mode)
                 protected = False
             elif not acted and reconciled:
                 safe, changed = self.protect(position, orders, stop, mode)
@@ -505,7 +512,7 @@ class Trading212Engine:
                     session = self.broker.session_for(ticker, now)
                     if session["open"] and now - session["opening"] >= ENTRY_DELAY and not acted:
                         # Usually cancels the resting stop first; _risk() then finishes the sale in the next cycles.
-                        acted = self.close(own[ticker], orders, trend.DOWN, "trend")
+                        acted = self.close(own[ticker], orders, trend.DOWN, now, "trend")
                         if acted:
                             book.event("decision", {"symbol": ticker, "action": "SELL", "reason": row["reason"]})
                 if row["buy"]:
@@ -578,7 +585,7 @@ class Trading212Engine:
                     if signal == "SELL" and valid_day and source_ok:
                         action = "SELL"
                         if not acted and ready and session["open"]:
-                            acted = self.close(position, orders, reason, mode)
+                            acted = self.close(position, orders, reason, now, mode)
                 elif book.get("data_errors", {}).get(symbol):
                     reason = book.get("data_errors")[symbol]
                 elif signal == "BUY":
